@@ -20,6 +20,7 @@ along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 import { defineComponent } from "vue";
 import { stats, type Stat } from "@/core/executor/stats.mts";
 import { status } from "@/core/core.mjs";
+import { getPipelineSnapshot, type PipelineCounters } from "@/core/executor/pipeline.mts";
 import { coreEvents } from "../../../core/events.mts";
 
 export default defineComponent({
@@ -27,6 +28,9 @@ export default defineComponent({
     dark: { type: Boolean, required: true },
     representation: { type: String, required: true },
     type: { type: String, required: true },
+    showSummary: { type: Boolean, default: true },
+    showInstructionStats: { type: Boolean, default: true },
+    showPipelineStats: { type: Boolean, default: true },
   },
 
   data() {
@@ -65,6 +69,19 @@ export default defineComponent({
     totalInstructions(): number {
       // eslint-disable-next-line @typescript-eslint/no-unused-expressions
       this.render;
+      if (this.isPipelineEnabled) {
+        // In cycle-step mode, totals are computed only up to the revealed cycle limit.
+        const limit =
+          this.pipelineSnapshot.phaseSteppingActive &&
+          this.pipelineSnapshot.revealCycleLimit !== null
+            ? this.pipelineSnapshot.revealCycleLimit
+            : this.pipelineSnapshot.counters.totalCycles;
+
+        return this.pipelineSnapshot.rows.filter(row =>
+          !row.flushed &&
+          row.timeline.some((token, idx) => token !== "" && idx + 1 <= limit),
+        ).length;
+      }
       return this.status.executedInstructions;
     },
 
@@ -72,6 +89,16 @@ export default defineComponent({
     totalCycles(): number {
       // eslint-disable-next-line @typescript-eslint/no-unused-expressions
       this.render;
+      if (this.isPipelineEnabled) {
+        // Show the currently revealed cycle while phase stepping is active.
+        if (
+          this.pipelineSnapshot.phaseSteppingActive &&
+          this.pipelineSnapshot.revealCycleLimit !== null
+        ) {
+          return this.pipelineSnapshot.revealCycleLimit;
+        }
+        return this.pipelineSnapshot.counters.totalCycles;
+      }
       return this.status.clkCycles;
     },
 
@@ -122,6 +149,40 @@ export default defineComponent({
       const max = Math.max(...values);
       return max > 0 ? max : 1;
     },
+
+    pipelineSnapshot() {
+      // eslint-disable-next-line @typescript-eslint/no-unused-expressions
+      this.render;
+      return getPipelineSnapshot();
+    },
+
+    isPipelineEnabled(): boolean {
+      return this.pipelineSnapshot.enabled;
+    },
+
+    pipelineCounters(): PipelineCounters {
+      return this.pipelineSnapshot.counters;
+    },
+
+    pipelineStatRows(): { label: string; value: number; title?: string }[] {
+      const c = this.pipelineCounters;
+      return [
+        { label: "Stalls (total)", value: c.stallsTotal, title: "RAW + structural + control" },
+        { label: "Stalls RAW", value: c.stallsRAW },
+        { label: "Stalls structural", value: c.stallsStructural },
+        { label: "Stalls control", value: c.stallsControl, title: "Cycles lost to branches and jumps" },
+        { label: "RAW dependencies", value: c.hazardRAW },
+        { label: "WAR dependencies", value: c.hazardWAR, title: "Reported only: no stall in an in-order pipeline" },
+        { label: "WAW dependencies", value: c.hazardWAW, title: "Reported only: no stall in an in-order pipeline" },
+        { label: "Forwarding uses", value: c.forwardingUses, title: "Operands taken from the bypass network" },
+        { label: "Branches (total)", value: c.branchTotal },
+        { label: "Branches taken", value: c.branchTaken },
+        { label: "Branch mispredicts", value: c.branchPredictWrong },
+        { label: "Jumps", value: c.jumpTotal },
+        { label: "Control penalty cycles", value: c.branchPenaltyCycles },
+        { label: "Flushed instructions", value: c.flushCount },
+      ];
+    },
   },
 
   methods: {
@@ -157,7 +218,7 @@ export default defineComponent({
   <div class="stats-container">
     <div class="stats-content">
       <!-- Summary Section -->
-      <div class="stats-summary">
+      <div v-if="showSummary" class="stats-summary">
         <div class="summary-card">
           <div class="summary-label">Total Instructions</div>
 
@@ -184,7 +245,7 @@ export default defineComponent({
       </div>
 
       <!-- Instruction Type Statistics -->
-      <div class="stats-section">
+      <div v-if="showInstructionStats" class="stats-section">
         <div class="section-header">
           <h6 class="section-title">Instruction Statistics</h6>
 
@@ -222,6 +283,18 @@ export default defineComponent({
                 :style="{ width: getPercentage(displayValue(item.stat)) + '%' }"
               ></div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="showPipelineStats" class="stats-section">
+        <div class="section-header">
+          <h6 class="section-title">Pipeline Statistics</h6>
+        </div>
+
+        <div class="stats-list">
+          <div v-for="stat in pipelineStatRows" :key="stat.label" class="stat-item" :title="stat.title">
+            <div class="stat-info"><div class="stat-name">{{ stat.label }}</div><div class="stat-value">{{ formatNumber(stat.value) }}</div></div>
           </div>
         </div>
       </div>

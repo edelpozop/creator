@@ -119,7 +119,7 @@ export default defineComponent({
       return arch?.guide;
     },
     showViewMenu() {
-      return ["architecture", "assembly", "simulator"].includes(
+      return ["architecture", "assembly", "simulator", "ilp"].includes(
         this.creator_mode,
       );
     },
@@ -131,6 +131,10 @@ export default defineComponent({
     },
     showExecuteMenu() {
       return this.creator_mode === "simulator";
+    },
+    showExecutionControls() {
+      // Reuse the same execution controls in both Simulator and ILP modes.
+      return ["simulator", "ilp"].includes(this.creator_mode);
     },
     showCompileButton() {
       return this.creator_mode === "assembly";
@@ -434,6 +438,12 @@ export default defineComponent({
           <font-awesome-icon :icon="['fas', 'gears']" class="me-2" /> Simulator
         </b-dropdown-item>
         <b-dropdown-item
+          @click="changeUIMode('ilp')"
+          :disabled="creator_mode === 'ilp'"
+        >
+          <font-awesome-icon :icon="['fas', 'diagram-project']" class="me-2" /> ILP
+        </b-dropdown-item>
+        <b-dropdown-item
           @click="changeUIMode('architecture')"
           :disabled="creator_mode === 'architecture'"
         >
@@ -606,7 +616,7 @@ export default defineComponent({
 
       <!-- Separator for buttons -->
       <div
-        v-if="showExecuteMenu || showCompileButton"
+        v-if="showExecutionControls || showCompileButton"
         class="button-separator"
       ></div>
 
@@ -620,7 +630,7 @@ export default defineComponent({
       </b-nav-item>
 
       <!-- Execute Controls (Simulator View) -->
-      <b-nav-item v-if="showExecuteMenu" class="execute-controls">
+      <b-nav-item v-if="showExecutionControls" class="execute-controls">
         <SimulatorControls
           ref="simulatorControls"
           :instructions="instructions || []"
@@ -628,6 +638,8 @@ export default defineComponent({
           :os="os || ''"
           :browser="browser || ''"
           :dark="dark"
+          :show-cycle-step="creator_mode === 'ilp'"
+          :show-stop-button="creator_mode !== 'ilp'"
           mode="toolbar"
         />
       </b-nav-item>

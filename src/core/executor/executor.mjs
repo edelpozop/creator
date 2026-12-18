@@ -49,6 +49,11 @@ import { handleTimer } from "./timers.mts";
 import { compileInstruction } from "./instructionCompiler.mts";
 import { coreEvents } from "../events.mts";
 import { clearAllRegisterGlows } from "../register/registerGlowState.mjs";
+import {
+    isPipelineEnabled,
+    recordPipelineInstruction,
+    resetPipelineState,
+} from "./pipeline.mts";
 
 const instructionCache = new Map();
 const compiledFunctions = new Map();
@@ -132,6 +137,8 @@ export function init() {
         i => parseInt(i.Address, 16) === Number(getPC()),
     );
     status.execution_index = entrypoint_index === -1 ? 0 : entrypoint_index;
+
+    resetPipelineState();
 }
 
 function handleInterrupts() {
@@ -354,6 +361,8 @@ function processCurrentInstruction(enableCache = true) {
         asm,
         machineCode,
         clockCycles: instruction.clk_cycles,
+        instructionType: instruction.type,
+        nwords: instruction.nwords,
         success: true,
     };
 }
@@ -404,6 +413,7 @@ function executeInstructionCycle() {
 
 export function step() {
     status.error = false;
+    const pcBefore = getPC();
 
     if (typeof document !== "undefined" && document?.app) {
         // Clear register highlighting from persistent store and notify UI
@@ -435,6 +445,16 @@ export function step() {
 
     if (instructionData) {
         result.instructionData = instructionData;
+
+        if (isPipelineEnabled() && instructionData.success) {
+            recordPipelineInstruction({
+                asm: instructionData.asm,
+                instructionType: instructionData.instructionType,
+                nwords: instructionData.nwords,
+                pcBefore,
+                pcAfter: getPC(),
+            });
+        }
     }
 
     return result;

@@ -101,6 +101,7 @@ export default defineComponent({
             :dark="dark"
             :instructions="instructions!"
             :autoscroll="true"
+            :show-cycle-step="false"
             mode="toolbar"
             ref="executionControls"
           />

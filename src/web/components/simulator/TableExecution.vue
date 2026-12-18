@@ -18,8 +18,9 @@ along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 -->
 <script>
 import { coreEvents } from "@/core/events.mts";
-import { architecture, loadedCreatino } from "@/core/core.mjs";
+import { loadedCreatino } from "@/core/core.mjs";
 import { creator_ga } from "@/core/utils/creator_ga.mjs";
+import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
 import CacheInfo from "@/web/components/architecture/cache_memory/CacheInfo.vue";
 // document.app.$data.architecture.name = "RISCV Sail 32/64"
 
@@ -28,6 +29,9 @@ export default {
     instructions: { type: Array, required: true },
     enter: { type: [Boolean, null], required: true },
     autoscroll: { type: Boolean, default: false },
+    showLoadedInstructions: { type: Boolean, default: true },
+    showPipelineStageColors: { type: Boolean, default: false },
+    instructionDisplayMode: { type: String, default: "user" },
   },
 
   components:{
@@ -35,6 +39,9 @@ export default {
   },
   data() {
     const base = (() => {
+      const loadedColumn = this.showLoadedInstructions
+        ? ["loadedInstructions"]
+        : [];
       if (
         document.app.$data.architecture_name === "RISC-V Sail 32 - Full Specification" ||
         document.app.$data.architecture_name === "RISC-V Sail 64 - Full Specification"
@@ -43,7 +50,7 @@ export default {
           case 0:
           case 1:
             return {
-              archInstructions: ["Address", "userInstructions", "loadedInstructions", "L1"],
+              archInstructions: ["Address", "userInstructions", ...loadedColumn, "L1"],
               sailArch: true,
             };
           case 2:
@@ -51,14 +58,14 @@ export default {
           case 4:
           case 5:
             return {
-              archInstructions: ["Address", "userInstructions", "loadedInstructions", "L1", "L2"],
+              archInstructions: ["Address", "userInstructions", ...loadedColumn, "L1", "L2"],
               sailArch: true,
             };
         }
       }
 
       return {
-        archInstructions: ["Address", "userInstructions", "loadedInstructions"],
+        archInstructions: ["Address", "userInstructions", ...loadedColumn],
         sailArch: false,
       };
     })();
@@ -66,23 +73,27 @@ export default {
     return {
       ...base,
       tableRenderKey: 0,
+      pipelineStageByAddress: {},
+      pipelineActiveCycle: 0,
     };
   },
 
   computed: {
-    processedInstructions() {
-      this.tableRenderKey;
-      return this.instructions.map(instruction => ({
-        ...instruction,
-        _cellVariants: {},
-      }));
-    },
-
     // Find the index of the currently executing instruction
     currentInstructionIndex() {
       return this.instructions.findIndex(
         inst => inst._rowVariant === "success" || inst._rowVariant === "warning"
       );
+    },
+
+    processedInstructions() {
+      this.tableRenderKey;
+      return this.instructions.map(instruction => {
+        return {
+          ...instruction,
+          _cellVariants: {},
+        };
+      });
     },
   },
 
@@ -167,15 +178,101 @@ export default {
     pptarget(addr, level, value) {
       return (`${addr}-${level}-${value}`);
     },
+    normalizeAddress(address) {
+      try {
+        return `0x${BigInt(address).toString(16)}`.toLowerCase();
+      } catch {
+        return String(address).trim().toLowerCase();
+      }
+    },
+    displayInstructionText(item) {
+      if (!item) return "";
+      // ILP can switch between author-facing source and machine-facing loaded view.
+      if (this.instructionDisplayMode === "loaded") {
+        return item.loaded || item.user || "";
+      }
+      return item.user || "";
+    },
+    getPipelineStage(address) {
+      const key = this.normalizeAddress(address);
+      return this.pipelineStageByAddress[key] || "";
+    },
+    getPipelineRowClass(stage) {
+      switch (stage) {
+        case "IF":
+          return "pipeline-row stage-if";
+        case "ID":
+          return "pipeline-row stage-id";
+        case "EX":
+          return "pipeline-row stage-ex";
+        case "MEM":
+          return "pipeline-row stage-mem";
+        case "WB":
+          return "pipeline-row stage-wb";
+        case "STALL":
+          return "pipeline-row stage-stall";
+        case "FLUSH":
+          return "pipeline-row stage-flush";
+        default:
+          return "";
+      }
+    },
+    pipelineRowClass(item) {
+      if (!item || !this.showPipelineStageColors) return "";
+      return this.getPipelineRowClass(this.getPipelineStage(item.Address));
+    },
+    refreshPipelineColors() {
+      if (!this.showPipelineStageColors) {
+        this.pipelineStageByAddress = {};
+        return;
+      }
+
+      const snapshot = getPipelineSnapshot();
+      // Stage coloring uses the visible cycle so Cycle Step and Run stay consistent.
+      const visibleCycle =
+        snapshot.phaseSteppingActive && snapshot.revealCycleLimit !== null
+          ? snapshot.revealCycleLimit
+          : snapshot.counters.totalCycles;
+      this.pipelineActiveCycle = visibleCycle;
+
+      const stagePriority = {
+        "": 0,
+        IF: 1,
+        ID: 2,
+        EX: 3,
+        MEM: 4,
+        WB: 5,
+        STALL: 6,
+        FLUSH: 7,
+      };
+
+      const stageByAddress = {};
+
+      for (const row of snapshot.rows) {
+        const key = this.normalizeAddress(row.pc);
+        const token = row.timeline[visibleCycle - 1] || "";
+
+        const current = stageByAddress[key] || "";
+        if ((stagePriority[token] || 0) >= (stagePriority[current] || 0)) {
+          stageByAddress[key] = token;
+        }
+      }
+
+      this.pipelineStageByAddress = stageByAddress;
+      this.tableRenderKey++;
+    },
     refreshTable(){
       this.tableRenderKey++;
     }
   },
   mounted(){
     coreEvents.on("sail-instruction-update", this.refreshTable);
+    coreEvents.on("stats-updated", this.refreshPipelineColors);
+    this.refreshPipelineColors();
   },
   beforeUnmount(){
     coreEvents.off("sail-instruction-update", this.refreshTable);
+    coreEvents.off("stats-updated", this.refreshPipelineColors);
   }
 };
 </script>
@@ -194,6 +291,7 @@ export default {
     :filter-function="filter"
     filter=" "
     primary-key="Address"
+    :tbody-tr-class="pipelineRowClass"
   >
     <!-- column headers -->
     <template #head(userInstructions)="_row"> User Instruction </template>
@@ -221,7 +319,7 @@ export default {
 
     <!-- user instruction -->
     <template #cell(userInstructions)="row">
-      <span v-if="row.item.visible"> {{ row.item.user }} </span>
+      <span v-if="row.item.visible"> {{ displayInstructionText(row.item) }} </span>
       <span v-else> &lt;&lt;Hidden&gt;&gt; </span>
     </template>
 
@@ -352,6 +450,14 @@ export default {
     opacity: 0.85;
   }
 }
+
+:deep(.pipeline-row.stage-if > td) { background: rgba(13, 110, 253, 0.2) !important; }
+:deep(.pipeline-row.stage-id > td) { background: rgba(111, 66, 193, 0.2) !important; }
+:deep(.pipeline-row.stage-ex > td) { background: rgba(25, 135, 84, 0.22) !important; }
+:deep(.pipeline-row.stage-mem > td) { background: rgba(255, 193, 7, 0.25) !important; }
+:deep(.pipeline-row.stage-wb > td) { background: rgba(13, 202, 240, 0.25) !important; }
+:deep(.pipeline-row.stage-stall > td) { background: rgba(220, 53, 69, 0.2) !important; }
+:deep(.pipeline-row.stage-flush > td) { background: rgba(108, 117, 125, 0.25) !important; }
 
 [data-bs-theme="dark"] {
   .instructions_table {

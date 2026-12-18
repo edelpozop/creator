@@ -56,6 +56,15 @@ export default defineComponent({
           <font-awesome-icon :icon="['fas', 'gears']" size="lg" />
         </div>
 
+        <div
+          class="activity-item"
+          :class="{ active: modelValue === 'ilp' }"
+          @click="selectMode('ilp')"
+          title="ILP"
+        >
+          <font-awesome-icon :icon="['fas', 'diagram-project']" size="lg" />
+        </div>
+
         <hr />
 
         <div v-if="modelValue === 'assembly'">

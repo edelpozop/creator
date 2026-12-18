@@ -59,6 +59,8 @@ import SelectArchitecture from "./components/SelectArchitecture.vue";
 import ArchitectureView from "./components/ArchitectureView.vue";
 import SimulatorView from "./components/SimulatorView.vue";
 import AssemblyView from "./components/AssemblyView.vue";
+// Dedicated ILP teaching view with pipeline timeline and split stats.
+import ILPView from "./components/ILPView.vue";
 
 const creatorASCII = `
  ██████╗██████╗ ███████╗ █████╗ ████████╗ ██████╗ ██████╗
@@ -95,6 +97,7 @@ export default {
     ArchitectureView,
     SimulatorView,
     AssemblyView,
+    ILPView,
     ActivityBar,
   },
 
@@ -394,7 +397,7 @@ export default {
     },
 
     showActivityBar(): boolean {
-      return ["architecture", "assembly", "simulator"].includes(
+      return ["architecture", "assembly", "simulator", "ilp"].includes(
         this.creator_mode,
       );
     },
@@ -865,6 +868,27 @@ export default {
           :target_port="target_port"
           :target_location="target_location"
           :flash_url="flash_url"
+        />
+
+        <ILPView
+          v-if="!isMobile && creator_mode === 'ilp'"
+          ref="ilpView"
+          :data_mode="data_mode"
+          :reg_name_representation="reg_name_representation"
+          :stat_representation="stat_representation"
+          :stat_type="stat_type"
+          :memory_segment="memory_segment"
+          :architecture_name="architecture_name"
+          :instructions="instructions"
+          :enter="enter"
+          :browser="browser!"
+          :os="os!"
+          :display="display"
+          :keyboard="keyboard"
+          :dark="dark!"
+          :autoscroll="autoscroll"
+          :callee_frame="callee_frame!"
+          :caller_frame="caller_frame!"
         />
       </main>
     </div>

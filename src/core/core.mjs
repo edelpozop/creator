@@ -46,6 +46,7 @@ import {
 } from "./executor/InterruptManager.mts";
 import { init, compileArchitectureFunctions } from "./executor/executor.mjs";
 import { DeviceManager } from "./executor/DeviceManager.mts";
+import { resetPipelineState } from "./executor/pipeline.mts";
 import { compileTimerFunctions } from "./executor/timers.mts";
 import * as archProcessor from "./utils/architectureProcessor.mjs";
 import { writeDataDumpMemory32, writeDataDumpMemory64 } from "./assembler/sailAssembler/web/CNAssambler.mjs";
@@ -365,6 +366,7 @@ export function reset() {
 
     // Reset stats
     resetStats();
+    resetPipelineState();
 
     // Reset decoder cache
     resetDecoderCache();

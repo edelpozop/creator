@@ -45,6 +45,8 @@
     "deno": "^2.5.4",
     "humanize-duration": "^3.33.0",
     "js-yaml": "^4.1.1",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.8",
     "mitt": "^3.0.1",
     "monaco-editor": "^0.54.0",
     "monaco-vim": "^0.4.2",

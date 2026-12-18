@@ -47,6 +47,14 @@ import { show_notification } from "@/web/utils.mjs";
 import type { Instruction } from "@/core/assembler/assembler";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
 import { sailexec, SailExecute } from "@/core/executor/sailSimRV/sailExecutor.mjs";
+import {
+  isPipelineEnabled,
+  disablePhaseStepping,
+  syncPhaseSteppingToCurrent,
+  startCycleStepping,
+  advanceCycleStepping,
+  getPipelineSnapshot,
+} from "@/core/executor/pipeline.mts";
 
 const props = defineProps({
   instructions: {
@@ -73,6 +81,14 @@ const props = defineProps({
     type: String,
     default: "default",
   },
+  showCycleStep: {
+    type: Boolean,
+    default: false,
+  },
+  showStopButton: {
+    type: Boolean,
+    default: true,
+  },
 });
 
 // Button state
@@ -82,6 +98,7 @@ const run_disable = ref(false);
 const stop_disable = ref(true);
 
 const isFinished = ref(false);
+const finishNotificationShown = ref(false);
 
 const hasError = ref(false);
 const errorMessage = ref("");
@@ -125,6 +142,7 @@ onMounted(() => {
 
   if (status.execution_index === -2) {
     isFinished.value = true;
+    finishNotificationShown.value = true;
   } else if (status.execution_index === -1) {
     hasError.value = true;
   }
@@ -173,6 +191,7 @@ function handleButtonStateUpdate(event: any) {
   }
 }
 
+
 // Watch for changes in instructions to update button states
 watch(
   () => props.instructions.length,
@@ -195,6 +214,12 @@ function pauseExec() {
   stop_disable.value = true;
 }
 
+function notifyExecutionFinishedOnce() {
+  if (finishNotificationShown.value) return;
+  show_notification("Execution finished", "success");
+  finishNotificationShown.value = true;
+}
+
 function execution_UI_update(ret: ExecutionResult | undefined) {
   if (ret === undefined) {
     return;
@@ -206,7 +231,11 @@ function execution_UI_update(ret: ExecutionResult | undefined) {
   root?.$refs.simulatorView?.$refs.memory?.refresh();
 
   /* STATS */
+  // Refresh both simulator and ILP stats panes after each execution-side state change.
   root?.$refs.simulatorView?.$refs.stats?.refresh();
+  root?.$refs.ilpView?.$refs.globalStats?.refresh();
+  root?.$refs.ilpView?.$refs.instructionStats?.refresh();
+  root?.$refs.ilpView?.$refs.pipelineStats?.refresh();
 
   /* EXECUTION TABLE */
   const currentPC = getPC();
@@ -283,6 +312,7 @@ function reset() {
   stop_disable.value = true;
 
   isFinished.value = false;
+  finishNotificationShown.value = false;
   hasError.value = false;
   errorMessage.value = "";
 
@@ -344,6 +374,7 @@ function execute_instruction() {
       instruction_disable.value = true;
       run_disable.value = true;
       isFinished.value = true;
+      notifyExecutionFinishedOnce();
     }
 
     if (status.execution_index === -1) {
@@ -369,12 +400,88 @@ function execute_instruction() {
 
     if (ret.draw !== null) {
       execution_UI_update(ret);
+      syncPhaseSteppingToCurrent();
     }
   }
 }
 
+function execute_cycle_step() {
+  if (architecture.config.name.includes("SRV")) {
+    execute_instruction();
+    return;
+  }
+
+  if (!isPipelineEnabled()) {
+    show_notification("Enable Pipeline mode first", "warning");
+    return;
+  }
+
+  let snapshot = getPipelineSnapshot();
+  if (!snapshot.phaseSteppingActive) {
+    startCycleStepping();
+    snapshot = getPipelineSnapshot();
+  }
+
+  const targetCycle = (snapshot.revealCycleLimit ?? 0) + 1;
+
+  // Prefetch just enough committed instructions so pipeline fetch reaches target cycle.
+  // This preserves overlap visibility (new instructions entering pipeline) in cycle-step mode.
+  let guard = 0;
+  while (
+    snapshot.nextFetchCycle <= targetCycle &&
+    status.execution_index >= 0 &&
+    guard < 64
+  ) {
+    set_execution_mode(0);
+
+    try {
+      step() as unknown as ExecutionResult;
+    } catch (err: any) {
+      console.error("Execution error:", err);
+      errorMessage.value = `${err.message || err.msg || err}`;
+
+      if (
+        status.execution_index >= 0 &&
+        status.execution_index < instruction_values.value.length
+      ) {
+        instruction_values.value[status.execution_index]!._rowVariant = "danger";
+      }
+
+      status.execution_index = -1;
+      status.error = true;
+      hasError.value = true;
+
+      execution_UI_update({ error: true, msg: err.message || err } as ExecutionResult);
+      return;
+    }
+
+    snapshot = getPipelineSnapshot();
+    guard += 1;
+  }
+
+  const revealNow = snapshot.revealCycleLimit ?? 0;
+  const totalNow = snapshot.counters.totalCycles;
+
+  if (revealNow >= totalNow) {
+    if (status.execution_index === -2) {
+      isFinished.value = true;
+      notifyExecutionFinishedOnce();
+      return;
+    }
+    if (status.execution_index >= 0) {
+      return;
+    }
+    show_notification("No more cycles to advance", "warning");
+    return;
+  }
+
+  advanceCycleStepping();
+  execution_UI_update({} as ExecutionResult);
+}
+
 function execute_program() {
   creator_ga("execute", "execute.run", "execute.run");
+  disablePhaseStepping();
 
   set_execution_mode(1);
 
@@ -504,6 +611,7 @@ function execute_program_packed() {
 
           if (status.execution_index === -2) {
             isFinished.value = true;
+            notifyExecutionFinishedOnce();
           } else if (status.execution_index === -1) {
             hasError.value = true;
           }
@@ -522,6 +630,7 @@ function execute_program_packed() {
 
       if (status.execution_index === -2) {
         isFinished.value = true;
+        notifyExecutionFinishedOnce();
       } else if (status.execution_index === -1) {
         hasError.value = true;
         errorMessage.value =
@@ -588,6 +697,21 @@ defineExpose({
       </button>
 
       <button
+        v-if="props.showCycleStep"
+        class="sim-button"
+        :class="{
+          'sim-button-dark': dark,
+          'is-hidden': isFinished || hasError,
+        }"
+        :disabled="instruction_disable || isFinished || hasError"
+        :tabindex="isFinished || hasError ? -1 : 0"
+        @click="execute_cycle_step"
+      >
+        <font-awesome-icon :icon="['fas', 'diagram-project']" class="icon-spacing" />
+        <span class="button-text">Cycle Step</span>
+      </button>
+
+      <button
         id="playExecution"
         class="sim-button"
         :class="{
@@ -640,6 +764,7 @@ defineExpose({
     </div>
 
     <button
+      v-if="props.showStopButton"
       id="stop_execution"
       class="sim-button"
       :class="{ 'sim-button-dark': dark }"
