@@ -197,7 +197,6 @@ jobs:
     name: Publish nightly release
     runs-on: ubuntu-latest
     needs: [build-cli-binaries, package-architectures, test]
-    # Only master publishes the nightly release
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     concurrency:
       group: nightly-release
@@ -256,7 +255,6 @@ jobs:
     name: Deploy CREATOR to GitHub Pages
     runs-on: ubuntu-latest
     needs: [build-web, test]
-    # GitHub Pages shows the pipeline branch for now
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/pipeline'
     concurrency:
       group: pages
