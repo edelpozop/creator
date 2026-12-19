@@ -6,6 +6,7 @@ import {
   type PipelineDependency,
 } from "@/core/executor/pipeline.mts";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
+import { displayedCycle, pinCycle, pinnedCycle } from "./pipelineCycle";
 
 const props = defineProps({
   instructions: {
@@ -29,7 +30,9 @@ defineExpose({
 function refresh() {
   snapshot.value = getPipelineSnapshot();
 
-  if (timelineContainer.value) {
+  // While the user inspects a past cycle, do not pull the view to the newest one.
+  // Same while an instruction is selected: the view stays centred on it.
+  if (timelineContainer.value && pinnedCycle.value === null && selectedRowId.value === null) {
     // Keep focus on newest activity while execution advances.
     timelineContainer.value.scrollLeft = timelineContainer.value.scrollWidth;
 
@@ -51,6 +54,94 @@ function refresh() {
       timelineContainer.value.scrollTop = Math.max(0, top);
     }
   }
+}
+
+/** Cycle shown by the stage view; its column is highlighted here. */
+const shownCycle = computed(() => displayedCycle(snapshot.value));
+
+function selectCycle(cycle: number) {
+  // Clicking the selected cycle again goes back to following the execution.
+  pinCycle(pinnedCycle.value === cycle ? null : cycle);
+}
+
+/* The sticky instruction column and header row cover part of the scroll area: centre
+ * within what is left visible. */
+function stickyWidth(container: HTMLElement): number {
+  return (container.querySelector("thead .sticky-col") as HTMLElement | null)?.offsetWidth ?? 0;
+}
+
+function headerHeight(container: HTMLElement): number {
+  return (container.querySelector("thead") as HTMLElement | null)?.offsetHeight ?? 0;
+}
+
+/** scrollLeft that puts the horizontal span [x1, x2] (table coordinates) in the middle. */
+function centeredLeft(container: HTMLElement, x1: number, x2: number): number {
+  const sticky = stickyWidth(container);
+  return (x1 + x2) / 2 - sticky - (container.clientWidth - sticky) / 2;
+}
+
+/** scrollTop that puts the vertical span [y1, y2] (table coordinates) in the middle. */
+function centeredTop(container: HTMLElement, y1: number, y2: number): number {
+  const header = headerHeight(container);
+  return (y1 + y2) / 2 - header - (container.clientHeight - header) / 2;
+}
+
+/** Centres the cycle's column and the rows of the instructions busy in that cycle. */
+function centerOnCycle(cycle: number) {
+  const container = timelineContainer.value;
+  const th = container?.querySelector(`th[data-cycle="${cycle}"]`) as HTMLElement | null;
+  if (!container || !th) return;
+
+  const busyRows = timelineRows.value
+    .filter(row => visibleToken(row.timeline[cycle - 1] || "", cycle, row.id) !== "")
+    .map(row => container.querySelector(`tr[data-row-id="${row.id}"]`) as HTMLElement | null)
+    .filter((tr): tr is HTMLElement => tr !== null);
+
+  let top = container.scrollTop;
+  if (busyRows.length > 0) {
+    const first = busyRows[0]!;
+    const last = busyRows[busyRows.length - 1]!;
+    top = centeredTop(container, first.offsetTop, last.offsetTop + last.offsetHeight);
+  }
+  const left = centeredLeft(container, th.offsetLeft, th.offsetLeft + th.offsetWidth);
+  container.scrollTo({ left: Math.max(0, left), top: Math.max(0, top), behavior: "smooth" });
+}
+
+// A cycle picked here or in the stage view: bring it and its instructions to the centre.
+watch(pinnedCycle, cycle => {
+  if (cycle === null) return;
+  nextTick(() => centerOnCycle(cycle));
+});
+
+function selectRow(rowId: number) {
+  if (selectedRowId.value === rowId) {
+    selectedRowId.value = null;
+    return;
+  }
+  selectedRowId.value = rowId;
+  nextTick(() => centerOnRow(rowId));
+}
+
+/** Scrolls so the instruction's row and the span of its stages sit in the middle. */
+function centerOnRow(rowId: number) {
+  const container = timelineContainer.value;
+  const row = timelineRows.value.find(r => r.id === rowId);
+  const tr = container?.querySelector(`tr[data-row-id="${rowId}"]`) as HTMLElement | null;
+  if (!container || !row || !tr) return;
+
+  const used = row.timeline
+    .map((token: string, idx: number) => (token ? idx + 1 : 0))
+    .filter((cycle: number) => cycle > 0);
+  const first = container.querySelector(`td[data-cell="${rowId}:${used[0]}"]`) as HTMLElement | null;
+  const last = container.querySelector(
+    `td[data-cell="${rowId}:${used[used.length - 1]}"]`,
+  ) as HTMLElement | null;
+  let left = container.scrollLeft;
+  if (first && last) {
+    left = centeredLeft(container, first.offsetLeft, last.offsetLeft + last.offsetWidth);
+  }
+  const top = centeredTop(container, tr.offsetTop, tr.offsetTop + tr.offsetHeight);
+  container.scrollTo({ left: Math.max(0, left), top: Math.max(0, top), behavior: "smooth" });
 }
 
 function toggleWindowExpand() {
@@ -108,6 +199,10 @@ const markerPrefix = `dep-arrow-${Math.random().toString(36).slice(2, 9)}`;
 const tableWrap = ref<HTMLElement | null>(null);
 const overlaySize = ref({ width: 0, height: 0 });
 const hoveredRowId = ref<number | null>(null);
+/** Instruction clicked in the timeline: kept highlighted and centred. */
+const selectedRowId = ref<number | null>(null);
+/** Row whose dependencies are highlighted: the hovered one, else the selected one. */
+const focusRowId = computed(() => hoveredRowId.value ?? selectedRowId.value);
 const hoveredArrowKey = ref<string | null>(null);
 
 /** Arrow ends measured from the table cells (no user offset applied). */
@@ -155,7 +250,7 @@ const dependencyCounts = computed(() => {
 /** Instructions linked to the hovered row, to highlight them. */
 const relatedRowIds = computed(() => {
   const related = new Set<number>();
-  const hovered = hoveredRowId.value;
+  const hovered = focusRowId.value;
   if (hovered === null) return related;
   for (const dep of visibleDependencies.value) {
     if (!arrowPrefs.value.show[dep.type]) continue;
@@ -328,7 +423,7 @@ function resetAllArcs() {
 }
 
 function arrowClass(arrow: Arrow) {
-  const hoveredRow = hoveredRowId.value;
+  const hoveredRow = focusRowId.value;
   const hoveredArrow = hoveredArrowKey.value;
   const focused =
     hoveredArrow === arrow.key ||
@@ -424,6 +519,9 @@ const timelineRows = computed(() => {
 
 watch([timelineRows, isWindowExpanded], ([rows]) => {
   if (rows.length === 0) resetAllArcs();
+  if (selectedRowId.value !== null && !rows.some(row => row.id === selectedRowId.value)) {
+    selectedRowId.value = null;
+  }
   scheduleArrows();
 });
 watch(arrowPrefs, scheduleArrows, { deep: true });
@@ -544,8 +642,18 @@ function rowHasActiveToken(row: any): boolean {
       <table class="timeline-table">
         <thead>
           <tr>
-            <th class="sticky-col">Inst</th>
-            <th v-for="cycle in timelineHeaders" :key="`h-${cycle}`">{{ cycle }}</th>
+            <th class="sticky-col corner-head">Inst</th>
+            <th
+              v-for="cycle in timelineHeaders"
+              :key="`h-${cycle}`"
+              :data-cycle="cycle"
+              class="cycle-head"
+              :class="{ 'cycle-selected': cycle === shownCycle }"
+              :title="`Show cycle ${cycle} in the stage view`"
+              @click="selectCycle(cycle)"
+            >
+              {{ cycle }}
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -553,9 +661,11 @@ function rowHasActiveToken(row: any): boolean {
             v-for="row in timelineRows"
             :key="row.id"
             :data-active="rowHasActiveToken(row)"
+            :data-row-id="row.id"
             :class="{
               'flushed-row': row.flushed,
               'hovered-row': hoveredRowId === row.id,
+              'selected-row': selectedRowId === row.id,
               'related-row': relatedRowIds.has(row.id),
             }"
             @mouseenter="hoveredRowId = row.id"
@@ -563,6 +673,7 @@ function rowHasActiveToken(row: any): boolean {
           >
             <td
               class="sticky-col inst-cell"
+              @click="selectRow(row.id)"
               :title="row.flushed ? `${row.pc} ${row.asm} (flushed: fetched on the wrong path)` : `${row.pc} ${row.asm}`"
             >
               <span class="inst-id-box">{{ row.flushed ? "✕" : `I${row.id}` }}</span>
@@ -572,7 +683,10 @@ function rowHasActiveToken(row: any): boolean {
               v-for="cycle in timelineHeaders"
               :key="`c-${row.id}-${cycle}`"
               :data-cell="`${row.id}:${cycle}`"
-              :class="timelineCellClass(visibleToken(row.timeline[cycle - 1] || '', cycle, row.id))"
+              :class="[
+                timelineCellClass(visibleToken(row.timeline[cycle - 1] || '', cycle, row.id)),
+                { 'cycle-selected': cycle === shownCycle },
+              ]"
             >
               {{ visibleToken(row.timeline[cycle - 1] || '', cycle, row.id) }}
             </td>
@@ -947,6 +1061,65 @@ function rowHasActiveToken(row: any): boolean {
 .timeline-table tbody tr.hovered-row td:not(.sticky-col) {
   outline: 1px solid rgba(13, 110, 253, 0.25);
   outline-offset: -1px;
+}
+
+.inst-cell {
+  cursor: pointer;
+}
+
+.timeline-table tbody tr.selected-row .sticky-col {
+  background: color-mix(in srgb, var(--bs-primary, #0d6efd) 14%, var(--bs-body-bg));
+  box-shadow: inset 4px 0 0 var(--bs-primary, #0d6efd);
+}
+
+.timeline-table tbody tr.selected-row td:not(.sticky-col) {
+  outline: 1px solid rgba(13, 110, 253, 0.45);
+  outline-offset: -1px;
+}
+
+.timeline-table tbody tr.selected-row .inst-id-box {
+  background: var(--bs-primary, #0d6efd);
+  border-color: var(--bs-primary, #0d6efd);
+  color: #fff;
+}
+
+/*
+ * Header row stays at the top while scrolling vertically. Stacking: arrows (1) < body
+ * cells < sticky instruction column (3) < header row (4) < "Inst" corner (5).
+ */
+.timeline-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--bs-body-bg);
+  // Collapsed borders do not travel with sticky cells: draw the bottom edge here.
+  box-shadow: inset 0 -1px 0 var(--bs-border-color);
+}
+
+.timeline-table thead th.corner-head {
+  left: 0;
+  z-index: 5;
+}
+
+.cycle-head {
+  cursor: pointer;
+  user-select: none;
+
+  &:hover {
+    background: var(--bs-tertiary-bg);
+  }
+}
+
+/* Column of the cycle shown in the stage view */
+.timeline-table th.cycle-selected {
+  background: var(--bs-primary, #0d6efd);
+  color: #fff;
+}
+
+.timeline-table td.cycle-selected {
+  box-shadow:
+    inset 2px 0 0 var(--bs-primary, #0d6efd),
+    inset -2px 0 0 var(--bs-primary, #0d6efd);
 }
 
 .flushed-row {

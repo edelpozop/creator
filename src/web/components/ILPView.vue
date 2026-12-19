@@ -9,6 +9,7 @@ import { coreEvents, CoreEventTypes } from "@/core/events.mts";
 import TableExecution from "./simulator/TableExecution.vue";
 import PipelineConfig from "./simulator/PipelineConfig.vue";
 import PipelineTimeline from "./simulator/PipelineTimeline.vue";
+import PipelineStages from "./simulator/PipelineStages.vue";
 import Stats from "./simulator/Stats.vue";
 
 export default defineComponent({
@@ -34,6 +35,7 @@ export default defineComponent({
     TableExecution,
     PipelineConfig,
     PipelineTimeline,
+    PipelineStages,
     Stats,
   },
   data() {
@@ -276,9 +278,9 @@ export default defineComponent({
       </b-row>
 
       <b-row class="g-2 ilp-main-row">
-        <!-- Top row: instruction list and cycle timeline side-by-side -->
-        <b-col cols="12" lg="4" class="ilp-panel-col">
-          <div class="ilp-block">
+        <!-- Left (narrow): the program, at least 20 instructions tall -->
+        <b-col cols="12" lg="3" class="ilp-stack-col">
+          <div class="ilp-block ilp-instructions">
             <div class="section-title">Instructions</div>
             <TableExecution
               :instructions="instructions"
@@ -291,10 +293,17 @@ export default defineComponent({
           </div>
         </b-col>
 
-        <b-col cols="12" lg="8" class="ilp-panel-col">
-          <div class="ilp-block">
-            <div class="section-title">Pipeline</div>
+        <!-- Right (wide): whole execution over time, and the detail of one cycle -->
+        <b-col cols="12" lg="9" class="ilp-stack-col">
+          <div class="ilp-block ilp-timeline">
             <PipelineTimeline
+              :instructions="instructions"
+              :instruction-display-mode="instructionDisplayMode"
+            />
+          </div>
+          <div class="ilp-block">
+            <div class="section-title">Pipeline Stages</div>
+            <PipelineStages
               :instructions="instructions"
               :instruction-display-mode="instructionDisplayMode"
             />
@@ -302,23 +311,9 @@ export default defineComponent({
         </b-col>
       </b-row>
 
-      <b-row class="g-2 ilp-events-row">
-        <b-col cols="12">
-          <div class="ilp-block">
-            <div class="section-title">Pipeline Events</div>
-            <div v-if="pipelineEvents.length === 0" class="events-empty">
-              Hazards, forwarding and branch outcomes will appear here.
-            </div>
-            <ol v-else class="events-list">
-              <li v-for="(event, idx) in pipelineEvents" :key="idx">{{ event }}</li>
-            </ol>
-          </div>
-        </b-col>
-      </b-row>
-
+      <!-- Bottom: global numbers, event log and detailed statistics side by side -->
       <b-row class="g-2 ilp-stats-row">
-        <!-- Bottom row: split statistics into global, instruction and pipeline domains -->
-        <b-col cols="12" lg="4" class="ilp-stats-col">
+        <b-col cols="12" md="6" lg="2" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Global Stats</div>
             <Stats
@@ -329,10 +324,22 @@ export default defineComponent({
               :show-summary="true"
               :show-instruction-stats="false"
               :show-pipeline-stats="false"
+              summary-layout="column"
             />
           </div>
         </b-col>
-        <b-col cols="12" lg="4" class="ilp-stats-col">
+        <b-col cols="12" md="6" lg="4" class="ilp-stats-col">
+          <div class="ilp-block">
+            <div class="section-title">Pipeline Events</div>
+            <div v-if="pipelineEvents.length === 0" class="events-empty">
+              Hazards, forwarding and branch outcomes will appear here.
+            </div>
+            <ol v-else class="events-list">
+              <li v-for="(event, idx) in pipelineEvents" :key="idx">{{ event }}</li>
+            </ol>
+          </div>
+        </b-col>
+        <b-col cols="12" md="6" lg="3" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Instruction Stats</div>
             <Stats
@@ -346,7 +353,7 @@ export default defineComponent({
             />
           </div>
         </b-col>
-        <b-col cols="12" lg="4" class="ilp-stats-col">
+        <b-col cols="12" md="6" lg="3" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Pipeline Stats</div>
             <Stats
@@ -410,19 +417,60 @@ export default defineComponent({
   font-weight: 600;
 }
 
-.ilp-panel-col {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-
 .ilp-stats-row {
   flex: 0 0 auto;
   min-height: 260px;
 }
 
-.ilp-events-row {
-  flex: 0 0 auto;
+/* Two blocks stacked in one column: natural height unless told otherwise */
+.ilp-stack-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+
+  > .ilp-block {
+    flex: 0 0 auto;
+  }
+}
+
+/*
+ * Instructions: a scrolling window of at least 20 rows. Rows get a fixed height so the
+ * minimum is exact: 20 rows + table header + section title + block padding.
+ */
+.ilp-instructions {
+  --inst-row-height: 28px;
+}
+
+.ilp-stack-col > .ilp-block.ilp-instructions {
+  flex: 1 1 0;
+  min-height: calc(21 * var(--inst-row-height) + 50px);
+}
+
+.ilp-instructions :deep(.instructions_table tr) {
+  height: var(--inst-row-height);
+}
+
+.ilp-instructions :deep(.instructions_table td),
+.ilp-instructions :deep(.instructions_table th) {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  line-height: 1.3;
+  vertical-align: middle;
+}
+
+/* Fixed height the user can stretch from the bottom-right corner */
+.ilp-stack-col > .ilp-block.ilp-timeline {
+  flex: 1 1 auto;
+  height: 380px;
+  min-height: 200px;
+  resize: vertical;
+  padding: 0;
+  border: 0;
+}
+
+.ilp-instructions :deep(.instructions_table) {
+  font-size: 0.9rem;
 }
 
 .events-empty {
@@ -434,7 +482,9 @@ export default defineComponent({
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 140px;
+  flex: 1 1 0;
+  min-height: 120px;
+  max-height: 320px;
   overflow-y: auto;
   font-family: monospace;
   font-size: 0.75rem;

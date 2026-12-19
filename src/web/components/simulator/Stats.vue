@@ -17,7 +17,7 @@ You should have received a copy of the GNU Lesser General Public License
 along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 -->
 <script lang="ts">
-import { defineComponent } from "vue";
+import { defineComponent, type PropType } from "vue";
 import { stats, type Stat } from "@/core/executor/stats.mts";
 import { status } from "@/core/core.mjs";
 import { getPipelineSnapshot, type PipelineCounters } from "@/core/executor/pipeline.mts";
@@ -31,6 +31,8 @@ export default defineComponent({
     showSummary: { type: Boolean, default: true },
     showInstructionStats: { type: Boolean, default: true },
     showPipelineStats: { type: Boolean, default: true },
+    /** "grid": cards side by side; "column": one compact row per metric. */
+    summaryLayout: { type: String as PropType<"grid" | "column">, default: "grid" },
   },
 
   data() {
@@ -218,7 +220,11 @@ export default defineComponent({
   <div class="stats-container">
     <div class="stats-content">
       <!-- Summary Section -->
-      <div v-if="showSummary" class="stats-summary">
+      <div
+        v-if="showSummary"
+        class="stats-summary"
+        :class="{ 'summary-column': summaryLayout === 'column' }"
+      >
         <div class="summary-card">
           <div class="summary-label">Total Instructions</div>
 
@@ -368,6 +374,28 @@ export default defineComponent({
     ui-monospace, "SF Mono", "Cascadia Code", "Source Code Pro", Menlo,
     Consolas, "DejaVu Sans Mono", monospace;
   color: rgba(var(--bs-body-color-rgb), 1);
+}
+
+/* Single column: label and value on one line, to save space */
+.stats-summary.summary-column {
+  grid-template-columns: 1fr;
+  gap: 4px;
+
+  .summary-card {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 5px 9px;
+  }
+
+  .summary-label {
+    margin-bottom: 0;
+  }
+
+  .summary-value {
+    font-size: 1rem;
+  }
 }
 
 /* Stats Section */

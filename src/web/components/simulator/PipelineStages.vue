@@ -1,0 +1,592 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import { coreEvents, CoreEventTypes } from "@/core/events.mts";
+import { displayedCycle, liveCycle, pinCycle, pinnedCycle } from "./pipelineCycle";
+
+const props = defineProps({
+  instructions: {
+    type: Array,
+    default: () => [],
+  },
+  instructionDisplayMode: {
+    type: String,
+    default: "user",
+  },
+});
+
+const STAGES = [
+  { name: "IF", title: "Instruction Fetch", cls: "st-if" },
+  { name: "ID", title: "Instruction Decode", cls: "st-id" },
+  { name: "EX", title: "Execute", cls: "st-ex" },
+  { name: "MEM", title: "Memory Access", cls: "st-mem" },
+  { name: "WB", title: "Write Back", cls: "st-wb" },
+] as const;
+type StageName = (typeof STAGES)[number]["name"];
+const STAGE_NAMES = new Set<string>(STAGES.map(s => s.name));
+
+const snapshot = ref(getPipelineSnapshot());
+
+function refresh() {
+  snapshot.value = getPipelineSnapshot();
+}
+
+onMounted(() => {
+  coreEvents.on(CoreEventTypes.STATS_UPDATED, refresh);
+  refresh();
+});
+
+onBeforeUnmount(() => {
+  coreEvents.off(CoreEventTypes.STATS_UPDATED, refresh);
+});
+
+const live = computed(() => liveCycle(snapshot.value));
+const cycle = computed(() => displayedCycle(snapshot.value));
+const following = computed(() => pinnedCycle.value === null);
+
+// A reset program starts over: go back to following the execution.
+watch(
+  () => snapshot.value.rows.length,
+  length => {
+    if (length === 0) pinCycle(null);
+  },
+);
+
+function goTo(target: number) {
+  const clamped = Math.min(Math.max(1, target), live.value);
+  // Reaching the newest cycle means following the execution again.
+  pinCycle(clamped >= live.value ? null : clamped);
+}
+
+function onSlider(event: Event) {
+  goTo(Number((event.target as HTMLInputElement).value));
+}
+
+/** Instruction text in the user's chosen form (as written / as loaded), by PC. */
+const textByPc = computed(() => {
+  const map = new Map<string, string>();
+  for (const ins of props.instructions as any[]) {
+    const key = String(ins.Address || "").trim().toLowerCase();
+    const text =
+      props.instructionDisplayMode === "loaded"
+        ? ins.loaded || ins.user
+        : ins.user || ins.loaded;
+    if (text && (!map.has(key) || ins.visible === true)) map.set(key, text);
+  }
+  return map;
+});
+
+function instructionText(row: { pc: string; asm: string; flushed?: boolean }): string {
+  const text = textByPc.value.get(String(row.pc || "").trim().toLowerCase());
+  if (text) return text;
+  return row.flushed ? "(wrong path)" : row.asm;
+}
+
+/** Length of the run of `token` around index `idx`, and the position of `idx` in it. */
+function runInfo(timeline: string[], idx: number, token: string) {
+  let start = idx;
+  while (start > 0 && timeline[start - 1] === token) start -= 1;
+  let end = idx;
+  while (end + 1 < timeline.length && timeline[end + 1] === token) end += 1;
+  return { step: idx - start + 1, total: end - start + 1 };
+}
+
+/** Stage the instruction was in before a STALL/FLUSH token at `idx`. */
+function stageBefore(timeline: string[], idx: number): StageName {
+  for (let j = idx - 1; j >= 0; j -= 1) {
+    const token = timeline[j] ?? "";
+    if (STAGE_NAMES.has(token)) return token as StageName;
+  }
+  return "IF";
+}
+
+type Occupant = {
+  id: number;
+  pc: string;
+  text: string;
+  status: "work" | "stall" | "flush";
+  step: number;
+  total: number;
+  reason: string;
+  forwards: string[];
+};
+
+/** Most recent hazard/structural event for instruction `id` up to the shown cycle. */
+function stallReason(id: number, upTo: number): string {
+  const mention = new RegExp(`\\bI${id}\\b`);
+  let found = "";
+  for (const event of snapshot.value.events) {
+    const match = /^C(\d+):\s*(.*)$/.exec(event);
+    if (!match) continue;
+    if (Number(match[1]) > upTo) continue;
+    const text = match[2] ?? "";
+    if (mention.test(text) && /stall|waits/i.test(text)) found = text;
+  }
+  return found;
+}
+
+const occupancy = computed(() => {
+  const byStage: Record<StageName, Occupant[]> = { IF: [], ID: [], EX: [], MEM: [], WB: [] };
+  const c = cycle.value;
+  if (c <= 0) return byStage;
+  const idx = c - 1;
+  const cfg = snapshot.value.config;
+  const rowsById = new Map(snapshot.value.rows.map(row => [row.id, row]));
+
+  for (const row of snapshot.value.rows) {
+    const token = row.timeline[idx];
+    if (!token) continue;
+
+    let stage: StageName;
+    let status: Occupant["status"] = "work";
+    let run = { step: 1, total: 1 };
+    if (token === "STALL") {
+      stage = stageBefore(row.timeline, idx);
+      status = "stall";
+      run = runInfo(row.timeline, idx, "STALL");
+    } else if (token === "FLUSH") {
+      stage = stageBefore(row.timeline, idx);
+      status = "flush";
+    } else if (STAGE_NAMES.has(token)) {
+      stage = token as StageName;
+      run = runInfo(row.timeline, idx, token);
+    } else {
+      continue;
+    }
+
+    // Operands bypassed into EX on its first cycle (producer has not written back yet).
+    const forwards: string[] = [];
+    if (stage === "EX" && status === "work" && run.step === 1 && cfg.forwardingEnabled) {
+      for (const dep of snapshot.value.dependencies) {
+        if (dep.type !== "RAW" || dep.toId !== row.id) continue;
+        const producer = rowsById.get(dep.fromId);
+        const producerWb = producer ? producer.timeline.lastIndexOf("WB") + 1 : 0;
+        if (producerWb >= c) forwards.push(`${dep.register} ← I${dep.fromId}`);
+      }
+    }
+
+    byStage[stage].push({
+      id: row.id,
+      pc: row.pc,
+      text: instructionText(row),
+      status,
+      step: run.step,
+      total: run.total,
+      reason: status === "stall" ? stallReason(row.id, c) : "",
+      forwards,
+    });
+  }
+  return byStage;
+});
+
+/** An empty stage behind a stalled/flushed one is a bubble, not just idle. */
+function isBubble(stageIndex: number): boolean {
+  for (let i = 0; i < stageIndex; i += 1) {
+    if (occupancy.value[STAGES[i]!.name].some(o => o.status !== "work")) return true;
+  }
+  return false;
+}
+</script>
+
+<template>
+  <div class="stages-block">
+    <div v-if="!snapshot.enabled" class="stages-empty">The pipeline is off.</div>
+    <div v-else-if="live === 0" class="stages-empty">
+      Run or step the program to see which instruction is in each stage.
+    </div>
+    <template v-else>
+      <!-- Cycle navigation -->
+      <div class="cycle-bar">
+        <div class="cycle-buttons">
+          <button title="First cycle" :disabled="cycle <= 1" @click="goTo(1)">
+            <font-awesome-icon :icon="['fas', 'backward-step']" />
+          </button>
+          <button title="Previous cycle" :disabled="cycle <= 1" @click="goTo(cycle - 1)">
+            <font-awesome-icon :icon="['fas', 'chevron-left']" />
+          </button>
+          <span class="cycle-label">
+            Cycle <strong>{{ cycle }}</strong> <span class="cycle-total">/ {{ live }}</span>
+          </span>
+          <button title="Next cycle" :disabled="cycle >= live" @click="goTo(cycle + 1)">
+            <font-awesome-icon :icon="['fas', 'chevron-right']" />
+          </button>
+        </div>
+        <input
+          class="cycle-slider"
+          type="range"
+          min="1"
+          :max="live"
+          :value="cycle"
+          aria-label="Cycle"
+          @input="onSlider"
+        />
+        <button
+          class="live-btn"
+          :class="{ on: following }"
+          title="Follow the execution"
+          @click="pinCycle(null)"
+        >
+          <span class="live-dot" /> Live
+        </button>
+      </div>
+
+      <!-- The five stages, separated by pipeline registers -->
+      <div class="stages-flow">
+        <template v-for="(stage, sIdx) in STAGES" :key="stage.name">
+          <div class="stage-box" :class="[stage.cls, { idle: occupancy[stage.name].length === 0 }]">
+            <div class="stage-head" :title="stage.title">
+              <span class="stage-name">{{ stage.name }}</span>
+              <span class="stage-title">{{ stage.title }}</span>
+            </div>
+
+            <div class="stage-body">
+              <div
+                v-for="occ in occupancy[stage.name]"
+                :key="occ.id"
+                class="occupant"
+                :class="`is-${occ.status}`"
+                :title="`${occ.pc}  ${occ.text}${occ.reason ? '\n' + occ.reason : ''}`"
+              >
+                <div class="occ-top">
+                  <span class="occ-id">{{ occ.id < 0 ? "✕" : `I${occ.id}` }}</span>
+                  <span v-if="occ.status === 'stall'" class="badge-stall">
+                    stall {{ occ.total > 1 ? `${occ.step}/${occ.total}` : "" }}
+                  </span>
+                  <span v-else-if="occ.status === 'flush'" class="badge-flush">flush</span>
+                  <span v-else-if="occ.total > 1" class="badge-progress">
+                    {{ occ.step }}/{{ occ.total }}
+                  </span>
+                </div>
+                <div class="occ-text">{{ occ.text }}</div>
+                <div v-if="occ.status === 'work' && occ.total > 1" class="progress">
+                  <span :style="{ width: `${(occ.step / occ.total) * 100}%` }" />
+                </div>
+                <div v-if="occ.reason" class="occ-note">{{ occ.reason }}</div>
+                <div v-for="fwd in occ.forwards" :key="fwd" class="occ-fwd">
+                  <font-awesome-icon :icon="['fas', 'share']" /> {{ fwd }}
+                </div>
+              </div>
+
+              <div v-if="occupancy[stage.name].length === 0" class="occ-empty">
+                {{ isBubble(sIdx) ? "bubble" : "—" }}
+              </div>
+            </div>
+          </div>
+
+          <div v-if="sIdx < STAGES.length - 1" class="latch" aria-hidden="true">
+            <span class="latch-bar" />
+            <span class="latch-label">{{ stage.name }}/{{ STAGES[sIdx + 1]!.name }}</span>
+          </div>
+        </template>
+      </div>
+    </template>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.stages-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.74rem;
+  min-width: 0;
+}
+
+.stages-empty {
+  padding: 0.7rem;
+  font-size: 0.75rem;
+  color: var(--bs-secondary-color);
+}
+
+/* ---------- Cycle navigation ---------- */
+.cycle-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.cycle-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+
+  button {
+    width: 24px;
+    height: 24px;
+    border: 1px solid var(--bs-border-color);
+    border-radius: 5px;
+    background: var(--bs-body-bg);
+    color: inherit;
+    font-size: 0.66rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+
+    &:hover:not(:disabled) {
+      background: var(--bs-tertiary-bg);
+    }
+
+    &:disabled {
+      opacity: 0.4;
+    }
+  }
+}
+
+.cycle-label {
+  min-width: 88px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-size: 0.9rem;
+  }
+}
+
+.cycle-total {
+  color: var(--bs-secondary-color);
+}
+
+.cycle-slider {
+  flex: 1 1 auto;
+  min-width: 80px;
+  accent-color: var(--bs-primary, #0d6efd);
+}
+
+.live-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  padding: 1px 9px;
+  font-size: 0.68rem;
+  font-weight: 700;
+
+  &.on {
+    color: var(--bs-body-color);
+    border-color: #2f9e44;
+  }
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bs-secondary-color);
+
+  .live-btn.on & {
+    background: #2f9e44;
+    box-shadow: 0 0 0 3px rgba(47, 158, 68, 0.25);
+  }
+}
+
+/* ---------- Stages ---------- */
+.stages-flow {
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.stage-box {
+  --stage-color: 108, 117, 125;
+  flex: 1 1 0;
+  min-width: 120px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--stage-color), 0.5);
+  background: rgba(var(--stage-color), 0.08);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: background 0.15s;
+
+  &.st-if { --stage-color: 13, 110, 253; }
+  &.st-id { --stage-color: 111, 66, 193; }
+  &.st-ex { --stage-color: 25, 135, 84; }
+  &.st-mem { --stage-color: 230, 170, 0; }
+  &.st-wb { --stage-color: 13, 170, 210; }
+
+  &.idle {
+    background: transparent;
+    border-style: dashed;
+  }
+}
+
+.stage-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0.25rem 0.45rem;
+  background: rgba(var(--stage-color), 0.22);
+  border-bottom: 1px solid rgba(var(--stage-color), 0.35);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.stage-name {
+  font-weight: 800;
+  font-size: 0.8rem;
+}
+
+.stage-title {
+  font-size: 0.6rem;
+  color: var(--bs-secondary-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-body {
+  flex: 1 1 auto;
+  padding: 0.35rem 0.4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-height: 72px;
+}
+
+.occupant {
+  border-radius: 6px;
+  padding: 0.3rem 0.4rem;
+  background: var(--bs-body-bg);
+  border: 1px solid rgba(var(--stage-color), 0.45);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  min-width: 0;
+
+  &.is-stall {
+    border-color: rgba(220, 53, 69, 0.7);
+    background: rgba(220, 53, 69, 0.08);
+  }
+
+  &.is-flush {
+    opacity: 0.65;
+
+    .occ-text {
+      text-decoration: line-through;
+    }
+  }
+}
+
+.occ-top {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-bottom: 0.15rem;
+}
+
+.occ-id {
+  font-weight: 800;
+  font-size: 0.68rem;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--bs-border-color);
+  background: var(--bs-tertiary-bg);
+}
+
+%badge {
+  margin-left: auto;
+  font-size: 0.58rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0 5px;
+  border-radius: 999px;
+}
+
+.badge-stall {
+  @extend %badge;
+  color: #fff;
+  background: #dc3545;
+}
+
+.badge-flush {
+  @extend %badge;
+  color: #fff;
+  background: #6c757d;
+}
+
+.badge-progress {
+  @extend %badge;
+  background: rgba(var(--stage-color), 0.2);
+}
+
+.occ-text {
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.progress {
+  height: 3px;
+  margin-top: 0.25rem;
+  border-radius: 999px;
+  background: rgba(var(--stage-color), 0.15);
+  overflow: hidden;
+
+  span {
+    display: block;
+    height: 100%;
+    background: rgb(var(--stage-color));
+    transition: width 0.15s;
+  }
+}
+
+.occ-note {
+  margin-top: 0.2rem;
+  font-size: 0.6rem;
+  color: #dc3545;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.occ-fwd {
+  margin-top: 0.15rem;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: rgb(var(--stage-color));
+}
+
+.occ-empty {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.66rem;
+  font-style: italic;
+  color: var(--bs-secondary-color);
+}
+
+/* Pipeline registers between stages */
+.latch {
+  flex: 0 0 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+}
+
+.latch-bar {
+  width: 6px;
+  flex: 1 1 auto;
+  max-height: 60px;
+  border-radius: 2px;
+  background: var(--bs-secondary-bg);
+  border: 1px solid var(--bs-border-color);
+}
+
+.latch-label {
+  font-size: 0.52rem;
+  font-weight: 700;
+  color: var(--bs-secondary-color);
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+}
+</style>
