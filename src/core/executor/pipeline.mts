@@ -80,6 +80,8 @@ export type PipelineRow = {
     asm: string;
     pc: string;
     timeline: string[];
+    /** Instruction class, used by the UI to place dependency arrows. */
+    kind?: InstructionKind;
     /** True for wrong-path instructions squashed by a branch/jump. */
     flushed?: boolean;
 };
@@ -102,7 +104,7 @@ const STAGES: StageName[] = ["IF", "ID", "EX", "MEM", "WB"];
 type StageTimes = Record<StageName, number> & { done: number };
 type StageLatencies = Record<StageName, number>;
 
-type InstructionKind = "ALU" | "LOAD" | "STORE" | "BRANCH" | "JUMP";
+export type InstructionKind = "ALU" | "LOAD" | "STORE" | "BRANCH" | "JUMP";
 
 type CommittedInstruction = {
     asm: string;
@@ -537,6 +539,7 @@ export function getPipelineSnapshot(): PipelineSnapshot & { events: string[] } {
             asm: row.asm,
             pc: row.pc,
             timeline: [...row.timeline],
+            kind: row.kind,
             flushed: row.flushed ?? false,
         })),
         events: [...eventLog]
@@ -784,6 +787,7 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         asm,
         pc: `0x${committed.pcBefore.toString(16)}`,
         timeline: [],
+        kind,
     };
     paintRow(row, times, lat);
     rows.push(row);

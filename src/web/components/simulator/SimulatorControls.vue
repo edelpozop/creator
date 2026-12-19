@@ -412,7 +412,7 @@ function execute_cycle_step() {
   }
 
   if (!isPipelineEnabled()) {
-    show_notification("Enable Pipeline mode first", "warning");
+    show_notification("Open the ILP view to step cycle by cycle", "warning");
     return;
   }
 

@@ -3,7 +3,7 @@ import { defineComponent, type PropType } from "vue";
 
 import type { StackFrame } from "@/core/memory/StackTracker.mjs";
 import { architecture } from "@/core/core.mjs";
-import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import { getPipelineSnapshot, setPipelineConfig } from "@/core/executor/pipeline.mts";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
 
 import TableExecution from "./simulator/TableExecution.vue";
@@ -44,12 +44,18 @@ export default defineComponent({
       pipelineEvents: [] as string[],
     };
   },
+  created() {
+    // The pipeline is simulated only while the ILP view is open. Runs before the
+    // children are set up, so PipelineConfig already reads `enabled: true`.
+    setPipelineConfig({ enabled: true });
+  },
   mounted() {
     coreEvents.on(CoreEventTypes.STATS_UPDATED, this.refreshEvents);
     this.refreshEvents();
   },
   beforeUnmount() {
     coreEvents.off(CoreEventTypes.STATS_UPDATED, this.refreshEvents);
+    setPipelineConfig({ enabled: false });
   },
   methods: {
     refreshEvents() {
