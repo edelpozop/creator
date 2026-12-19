@@ -157,3 +157,25 @@ Deno.test("pipeline: WAR and WAW are reported without stalls", () => {
     assertEquals(s.counters.hazardWAW, 1);
     assertEquals(s.counters.stallsTotal, 0);
 });
+
+Deno.test("pipeline: rows keep the instruction kind and statistics type", () => {
+    resetPipelineState();
+    setPipelineConfig({ ...getDefaultPipelineConfig(), enabled: true });
+    recordPipelineInstruction({
+        asm: "lw x1, 0(x2)",
+        instructionType: "Memory access",
+        pcBefore: 0n,
+        pcAfter: 4n,
+        nwords: 1,
+    });
+    recordPipelineInstruction({
+        asm: "add x3, x1, x4",
+        instructionType: "Arithmetic integer",
+        pcBefore: 4n,
+        pcAfter: 8n,
+        nwords: 1,
+    });
+    const [load, add] = getPipelineSnapshot().rows;
+    assertEquals([load!.kind, load!.type], ["LOAD", "Memory access"]);
+    assertEquals([add!.kind, add!.type], ["ALU", "Arithmetic integer"]);
+});

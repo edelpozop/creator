@@ -82,6 +82,8 @@ export type PipelineRow = {
     timeline: string[];
     /** Instruction class, used by the UI to place dependency arrows. */
     kind?: InstructionKind;
+    /** Statistics category of the instruction (architecture `type`, e.g. "Memory access"). */
+    type?: string;
     /** True for wrong-path instructions squashed by a branch/jump. */
     flushed?: boolean;
 };
@@ -540,6 +542,7 @@ export function getPipelineSnapshot(): PipelineSnapshot & { events: string[] } {
             pc: row.pc,
             timeline: [...row.timeline],
             kind: row.kind,
+            type: row.type,
             flushed: row.flushed ?? false,
         })),
         events: [...eventLog]
@@ -788,6 +791,7 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         pc: `0x${committed.pcBefore.toString(16)}`,
         timeline: [],
         kind,
+        type: committed.instructionType,
     };
     paintRow(row, times, lat);
     rows.push(row);

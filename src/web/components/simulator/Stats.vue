@@ -60,11 +60,59 @@ export default defineComponent({
       // eslint-disable-next-line @typescript-eslint/no-unused-expressions
       this.render; // Create reactive dependency
 
+      // With the pipeline on, count and cycles come from the simulated pipeline:
+      // the architecture's clk_cycles is 1 for every instruction, so it says nothing.
+      const pipelineStats = this.pipelineStatsByType;
+
       const arr: Array<{ type: string; stat: Stat }> = [];
       this.stats.forEach((stat, type) => {
-        arr.push({ type, stat });
+        arr.push({
+          type,
+          stat: pipelineStats
+            ? (pipelineStats.get(type) ?? { instructions: 0, cycles: 0 })
+            : stat,
+        });
       });
       return arr;
+    },
+
+    /**
+     * Per instruction type: committed instructions and the cycles they spent in the
+     * pipeline (IF to WB, stalls included), up to the revealed cycle while stepping.
+     * Null when the pipeline is off.
+     */
+    pipelineStatsByType(): Map<string, Stat> | null {
+      if (!this.isPipelineEnabled) return null;
+      const snapshot = this.pipelineSnapshot;
+      const limit =
+        snapshot.phaseSteppingActive && snapshot.revealCycleLimit !== null
+          ? snapshot.revealCycleLimit
+          : snapshot.counters.totalCycles;
+
+      const byType = new Map<string, Stat>();
+      for (const row of snapshot.rows) {
+        if (row.flushed || !row.type) continue;
+        const cycles = row.timeline.filter((token, idx) => token !== "" && idx < limit).length;
+        if (cycles === 0) continue;
+        const entry = byType.get(row.type) ?? { instructions: 0, cycles: 0 };
+        entry.instructions += 1;
+        entry.cycles += cycles;
+        byType.set(row.type, entry);
+      }
+      return byType;
+    },
+
+    countTitle(): string {
+      return this.isPipelineEnabled
+        ? "Instructions of each type that went through the pipeline"
+        : "Executed instructions of each type";
+    },
+
+    cyclesTitle(): string {
+      return this.isPipelineEnabled
+        ? "Cycles each type spent in the pipeline, from IF to WB including stalls. " +
+            "Instructions overlap, so the sum is larger than the total cycles."
+        : "Clock cycles of each type, as defined by the architecture (clk_cycles)";
     },
 
     // Total instructions executed
@@ -259,6 +307,7 @@ export default defineComponent({
             <button
               class="toggle-btn"
               :class="{ active: currentRepresentation === 'instructions' }"
+              :title="countTitle"
               @click="setRepresentation('instructions')"
             >
               Count
@@ -266,6 +315,7 @@ export default defineComponent({
             <button
               class="toggle-btn"
               :class="{ active: currentRepresentation === 'cycles' }"
+              :title="cyclesTitle"
               @click="setRepresentation('cycles')"
             >
               Cycles
