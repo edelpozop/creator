@@ -4,8 +4,14 @@ import {
   getPipelineConfig,
   setPipelineConfig,
   getDefaultPipelineConfig,
+  getPipelinePenalties,
+  getPipelineStages,
+  MAX_STAGE_DEPTH,
+  PIPELINE_LAYOUTS,
   PIPELINE_PRESETS,
+  type LogicalStage,
   type PipelineConfig,
+  type PipelineLayout,
   type PipelinePresetId,
 } from "@/core/executor/pipeline.mts";
 
@@ -35,34 +41,61 @@ type LatencyKey =
   | "memReadCycles"
   | "memWriteCycles"
   | "wbCycles";
+type DepthKey = "depthIF" | "depthID" | "depthEX" | "depthMEM" | "depthWB";
+type NumberKey = LatencyKey | DepthKey;
+type Field = { key: LatencyKey; label: string; title: string };
 
-/** Pipeline stages drawn left to right, each with its latency inputs. */
-const stages: {
-  name: string;
-  cls: string;
-  fields: { key: LatencyKey; label: string; title: string }[];
-}[] = [
-  { name: "IF", cls: "st-if", fields: [{ key: "ifCycles", label: "", title: "Instruction fetch" }] },
-  { name: "ID", cls: "st-id", fields: [{ key: "idCycles", label: "", title: "Decode / register read" }] },
-  {
-    name: "EX",
-    cls: "st-ex",
-    fields: [
-      { key: "exAluCycles", label: "ALU", title: "Integer ALU operations" },
-      { key: "exMulCycles", label: "MUL", title: "Multiplications (non-pipelined unit)" },
-      { key: "exDivCycles", label: "DIV", title: "Divisions (non-pipelined unit)" },
-    ],
-  },
-  {
-    name: "MEM",
-    cls: "st-mem",
-    fields: [
-      { key: "memReadCycles", label: "Read", title: "Loads" },
-      { key: "memWriteCycles", label: "Write", title: "Stores" },
-    ],
-  },
-  { name: "WB", cls: "st-wb", fields: [{ key: "wbCycles", label: "", title: "Register write-back" }] },
-];
+/** Latency inputs of each function. */
+const ROLE_FIELDS: Record<LogicalStage, Field[]> = {
+  IF: [{ key: "ifCycles", label: "", title: "Instruction fetch" }],
+  ID: [{ key: "idCycles", label: "", title: "Decode / register read" }],
+  EX: [
+    { key: "exAluCycles", label: "ALU", title: "Integer ALU operations" },
+    { key: "exMulCycles", label: "MUL", title: "Multiplications (non-pipelined unit)" },
+    { key: "exDivCycles", label: "DIV", title: "Divisions (non-pipelined unit)" },
+  ],
+  MEM: [
+    { key: "memReadCycles", label: "Read", title: "Loads" },
+    { key: "memWriteCycles", label: "Write", title: "Stores" },
+  ],
+  WB: [{ key: "wbCycles", label: "", title: "Register write-back" }],
+};
+
+const layoutEntries = Object.entries(PIPELINE_LAYOUTS) as [
+  PipelineLayout,
+  (typeof PIPELINE_LAYOUTS)[PipelineLayout],
+][];
+
+/** Stages of the chosen design, each with its depth and the latencies of its functions. */
+const groups = computed(() =>
+  PIPELINE_LAYOUTS[pipelineConfig.value.layout].groups.map(roles => {
+    const merged = roles.length > 1;
+    return {
+      name: roles.join("/"),
+      cls: `st-${roles[0]!.toLowerCase()}`,
+      depthKey: `depth${roles[0]!}` as DepthKey,
+      // In a merged stage, unlabeled single inputs get the function name ("WB").
+      fields: roles.flatMap(role =>
+        ROLE_FIELDS[role].map(field => ({
+          ...field,
+          label: field.label || (merged ? role : ""),
+        })),
+      ),
+    };
+  }),
+);
+
+/** Physical stages of the current configuration ("IF1", "IF2", "EX/MEM"...). */
+const physicalStages = computed(() => getPipelineStages(pipelineConfig.value));
+
+/** Hazard costs that follow from the current structure, shown under the table. */
+const penalties = computed(() => getPipelinePenalties(pipelineConfig.value));
+const cycles = (n: number) => `${n} cycle${n === 1 ? "" : "s"}`;
+
+/** Sub-stage names of one design group, shown when it is split. */
+function subStageNames(groupIndex: number): string[] {
+  return physicalStages.value.filter(stage => stage.group === groupIndex).map(stage => stage.name);
+}
 
 const branchStages: PipelineConfig["branchResolveStage"][] = ["IF", "ID", "EX"];
 const predictionPolicies: {
@@ -76,7 +109,7 @@ const predictionPolicies: {
 const presetDescription = computed(() =>
   selectedPreset.value
     ? PIPELINE_PRESETS[selectedPreset.value].description
-    : "Custom values: edit any option below.",
+    : "Custom values.",
 );
 
 /** One-line summary shown in the header while the panel is collapsed. */
@@ -84,24 +117,28 @@ const summary = computed(() => {
   const c = pipelineConfig.value;
   return [
     selectedPreset.value ? PIPELINE_PRESETS[selectedPreset.value].label : "Custom",
+    `${physicalStages.value.length} stages`,
     c.forwardingEnabled ? "Forwarding" : "No forwarding",
     `Branch ${c.branchResolveStage} · ${c.branchPredictionPolicy === "static_taken" ? "taken" : "not taken"}`,
     ...(c.structuralUnifiedMemory ? ["Unified memory"] : []),
   ];
 });
 
-function isChanged(key: LatencyKey): boolean {
+const maxFor = (key: NumberKey) => (key.startsWith("depth") ? MAX_STAGE_DEPTH : 64);
+
+function isChanged(key: NumberKey): boolean {
   return pipelineConfig.value[key] !== defaults[key];
 }
 
-function step(key: LatencyKey, delta: number) {
+function step(key: NumberKey, delta: number) {
   const current = Number(pipelineConfig.value[key]) || 1;
-  pipelineConfig.value[key] = Math.max(1, current + delta);
+  pipelineConfig.value[key] = Math.min(maxFor(key), Math.max(1, current + delta));
 }
 
-function sanitize(key: LatencyKey) {
+function sanitize(key: NumberKey) {
   const value = Math.floor(Number(pipelineConfig.value[key]));
-  pipelineConfig.value[key] = Number.isFinite(value) && value >= 1 ? value : 1;
+  pipelineConfig.value[key] =
+    Number.isFinite(value) && value >= 1 ? Math.min(maxFor(key), value) : 1;
 }
 
 function applyPreset(presetId: PipelinePresetId | "") {
@@ -190,14 +227,14 @@ watch(instructionDisplayMode, mode => {
               {{ preset.label }}
             </option>
           </select>
-          <p class="field-help">{{ presetDescription }}</p>
+          <p class="field-help clamp" :title="presetDescription">{{ presetDescription }}</p>
 
           <label class="switch">
             <input v-model="pipelineConfig.forwardingEnabled" type="checkbox" />
             <span class="track"><span class="thumb" /></span>
             <span class="switch-text">
               Forwarding
-              <small>Bypass results to EX without waiting for WB</small>
+              <small>Bypass results without waiting for WB</small>
             </span>
           </label>
           <label class="switch">
@@ -205,13 +242,13 @@ watch(instructionDisplayMode, mode => {
             <span class="track"><span class="thumb" /></span>
             <span class="switch-text">
               Unified memory
-              <small>IF and MEM share one port: loads/stores block fetch</small>
+              <small>IF and MEM share one port</small>
             </span>
           </label>
         </section>
 
-        <!-- Branch handling -->
-        <section class="cfg-card">
+        <!-- Branch handling and what the tables show -->
+        <section class="cfg-card cfg-branches">
           <h6>Branches</h6>
 
           <span class="field-label">Resolved in</span>
@@ -222,7 +259,6 @@ watch(instructionDisplayMode, mode => {
               role="radio"
               :aria-checked="pipelineConfig.branchResolveStage === stage"
               :class="{ active: pipelineConfig.branchResolveStage === stage }"
-             
               @click="pipelineConfig.branchResolveStage = stage"
             >
               {{ stage }}
@@ -237,7 +273,6 @@ watch(instructionDisplayMode, mode => {
               role="radio"
               :aria-checked="pipelineConfig.branchPredictionPolicy === policy.value"
               :class="{ active: pipelineConfig.branchPredictionPolicy === policy.value }"
-             
               @click="pipelineConfig.branchPredictionPolicy = policy.value"
             >
               {{ policy.label }}
@@ -265,24 +300,110 @@ watch(instructionDisplayMode, mode => {
           </div>
         </section>
 
-        <!-- Stage latencies drawn as the pipeline itself -->
-        <section class="cfg-card cfg-latencies">
-          <h6>Stage latencies <small>cycles</small></h6>
-          <div class="stage-flow">
-            <template v-for="(stage, idx) in stages" :key="stage.name">
-              <div class="stage" :class="stage.cls">
-                <div class="stage-name">{{ stage.name }}</div>
+        <!-- Pipeline structure: one column per stage, fixed rows -->
+        <section class="cfg-card cfg-structure">
+          <div class="structure-head">
+            <h6>Pipeline structure</h6>
+            <div class="segmented small" role="radiogroup" aria-label="Pipeline design">
+              <button
+                v-for="[id, layout] in layoutEntries"
+                :key="id"
+                role="radio"
+                :aria-checked="pipelineConfig.layout === id"
+                :class="{ active: pipelineConfig.layout === id }"
+                :title="layout.description"
+                @click="pipelineConfig.layout = id"
+              >
+                {{ layout.label }}
+              </button>
+            </div>
+            <span class="stage-count" :title="physicalStages.map(st => st.name).join(' · ')">
+              {{ physicalStages.length }} physical stages
+            </span>
+          </div>
+
+          <div class="structure-scroll">
+            <div
+              class="structure-table"
+              :style="{ gridTemplateColumns: `auto repeat(${groups.length}, minmax(max-content, 1fr))` }"
+            >
+              <!-- Row 1: stage and its sub-stages -->
+              <span />
+              <div
+                v-for="(group, gIdx) in groups"
+                :key="`h-${group.name}`"
+                class="st-head"
+                :class="group.cls"
+              >
+                <span class="stage-name">{{ group.name }}</span>
+                <span v-if="pipelineConfig[group.depthKey] > 1" class="substages">
+                  <span v-for="name in subStageNames(gIdx)" :key="name">{{ name }}</span>
+                </span>
+              </div>
+
+              <!-- Row 2: depth (pipelined sub-stages) -->
+              <span
+                class="row-label"
+                title="Split the stage into pipelined sub-stages of one cycle each: they overlap"
+              >
+                Depth
+              </span>
+              <div
+                v-for="group in groups"
+                :key="`d-${group.name}`"
+                class="st-cell"
+                :class="group.cls"
+              >
+                <div class="stepper depth" :class="{ changed: isChanged(group.depthKey) }">
+                  <button
+                    :disabled="pipelineConfig[group.depthKey] <= 1"
+                    :aria-label="`Fewer ${group.name} sub-stages`"
+                    @click="step(group.depthKey, -1)"
+                  >
+                    −
+                  </button>
+                  <input
+                    v-model.number="pipelineConfig[group.depthKey]"
+                    type="number"
+                    min="1"
+                    :max="MAX_STAGE_DEPTH"
+                    :aria-label="`${group.name} sub-stages`"
+                    @blur="sanitize(group.depthKey)"
+                  />
+                  <button
+                    :disabled="pipelineConfig[group.depthKey] >= MAX_STAGE_DEPTH"
+                    :aria-label="`More ${group.name} sub-stages`"
+                    @click="step(group.depthKey, 1)"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+
+              <!-- Row 3: cycles of each function, side by side -->
+              <span
+                class="row-label"
+                title="Cycles the stage takes: slower, without overlap (non-pipelined)"
+              >
+                Cycles
+              </span>
+              <div
+                v-for="group in groups"
+                :key="`c-${group.name}`"
+                class="st-cell st-fields"
+                :class="group.cls"
+              >
                 <div
-                  v-for="field in stage.fields"
+                  v-for="field in group.fields"
                   :key="field.key"
                   class="stage-field"
-                  :title="field.title"
+                  :title="`${field.title}: cycles`"
                 >
                   <span v-if="field.label" class="stage-field-label">{{ field.label }}</span>
                   <div class="stepper" :class="{ changed: isChanged(field.key) }">
                     <button
                       :disabled="pipelineConfig[field.key] <= 1"
-                      :aria-label="`Decrease ${stage.name} ${field.label}`"
+                      :aria-label="`Decrease ${group.name} ${field.label}`"
                       @click="step(field.key, -1)"
                     >
                       −
@@ -291,13 +412,11 @@ watch(instructionDisplayMode, mode => {
                       v-model.number="pipelineConfig[field.key]"
                       type="number"
                       min="1"
-                     
-                      :aria-label="`${stage.name} ${field.label} cycles`"
+                      :aria-label="`${group.name} ${field.label} cycles`"
                       @blur="sanitize(field.key)"
                     />
                     <button
-                     
-                      :aria-label="`Increase ${stage.name} ${field.label}`"
+                      :aria-label="`Increase ${group.name} ${field.label}`"
                       @click="step(field.key, 1)"
                     >
                       +
@@ -305,14 +424,40 @@ watch(instructionDisplayMode, mode => {
                   </div>
                 </div>
               </div>
-              <font-awesome-icon
-                v-if="idx < stages.length - 1"
-                class="stage-arrow"
-                :icon="['fas', 'chevron-right']"
-              />
-            </template>
+            </div>
           </div>
-          <p class="field-help">Values different from the default are highlighted.</p>
+
+          <!-- What this structure costs, computed live -->
+          <div class="penalties" aria-live="polite">
+            <span class="penalties-label">With this structure</span>
+            <span
+              class="penalty"
+              :class="{ zero: penalties.loadUse === 0 }"
+              title="Stalls of an instruction that uses the value loaded by the instruction right before it"
+            >
+              Load-use <strong>{{ cycles(penalties.loadUse) }}</strong>
+            </span>
+            <span
+              class="penalty"
+              :class="{ zero: penalties.aluToAlu === 0 }"
+              title="Stalls between two dependent ALU instructions in a row"
+            >
+              ALU → ALU <strong>{{ cycles(penalties.aluToAlu) }}</strong>
+            </span>
+            <span
+              class="penalty"
+              :class="{ zero: penalties.mispredict === 0 }"
+              title="Cycles lost by a mispredicted branch"
+            >
+              Mispredict <strong>{{ cycles(penalties.mispredict) }}</strong>
+            </span>
+            <span
+              class="penalty neutral"
+              title="Extra cycles until the first instruction completes: N instructions take N + this"
+            >
+              Fill <strong>{{ cycles(penalties.fill) }}</strong>
+            </span>
+          </div>
         </section>
       </div>
     </div>
@@ -403,7 +548,8 @@ $accent: var(--bs-primary, #0d6efd);
 
 .cfg-grid {
   display: grid;
-  grid-template-columns: minmax(210px, 1fr) minmax(190px, 0.8fr) minmax(380px, 2fr);
+  // Room for the controls to breathe; the structure table takes the rest.
+  grid-template-columns: minmax(210px, 1fr) minmax(170px, 0.65fr) minmax(0, 2.8fr);
   gap: 0.55rem;
 }
 
@@ -566,35 +712,10 @@ $accent: var(--bs-primary, #0d6efd);
   }
 }
 
-/* ---------- Stage latencies ---------- */
-.stage-flow {
-  display: flex;
-  align-items: stretch;
-  gap: 0.25rem;
-  overflow-x: auto;
-  padding-bottom: 2px;
-}
-
-.stage-arrow {
-  align-self: center;
-  font-size: 0.6rem;
-  color: var(--bs-secondary-color);
-  flex: 0 0 auto;
-}
-
-.stage {
+/* ---------- Stage colours (shared by the structure table cells) ---------- */
+.st-head,
+.st-cell {
   --stage-color: 108, 117, 125;
-  flex: 1 1 0;
-  min-width: 70px;
-  border-radius: 6px;
-  border: 1px solid rgba(var(--stage-color), 0.45);
-  border-top: 3px solid rgb(var(--stage-color));
-  background: rgba(var(--stage-color), 0.1);
-  padding: 0.25rem 0.3rem 0.35rem;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.2rem;
 
   &.st-if { --stage-color: 13, 110, 253; }
   &.st-id { --stage-color: 111, 66, 193; }
@@ -613,6 +734,7 @@ $accent: var(--bs-primary, #0d6efd);
   display: flex;
   flex-direction: column;
   align-items: center;
+  gap: 1px;
 }
 
 .stage-field-label {
@@ -684,9 +806,166 @@ $accent: var(--bs-primary, #0d6efd);
     grid-template-columns: 1fr 1fr;
   }
 
-  .cfg-latencies {
+  .cfg-structure {
     grid-column: 1 / -1;
   }
+}
+
+.field-help.clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.segmented.small {
+  align-self: center;
+
+  button {
+    padding: 2px 7px;
+    font-size: 0.66rem;
+  }
+}
+
+/* Branches: options stretch over the whole card width */
+.cfg-branches .segmented {
+  display: flex;
+  align-self: stretch;
+
+  button {
+    flex: 1 1 0;
+    text-align: center;
+  }
+}
+
+/* ---------- Pipeline structure ---------- */
+.structure-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.1rem;
+
+  h6 {
+    margin: 0;
+  }
+}
+
+.stage-count {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--bs-secondary-color);
+}
+
+.substages {
+  display: flex;
+  justify-content: center;
+  gap: 2px;
+
+  span {
+    font-size: 0.55rem;
+    font-weight: 700;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: rgba(var(--stage-color), 0.2);
+  }
+}
+
+/* One column per stage, fixed rows: the table grows sideways, never downwards. */
+.structure-scroll {
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.structure-table {
+  display: grid;
+  column-gap: 4px;
+  row-gap: 0;
+  align-items: stretch;
+}
+
+.row-label {
+  align-self: center;
+  padding-right: 0.4rem;
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: var(--bs-secondary-color);
+  cursor: help;
+}
+
+.st-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 0.2rem 0.35rem;
+  border-radius: 6px 6px 0 0;
+  border-top: 3px solid rgb(var(--stage-color));
+  background: rgba(var(--stage-color), 0.18);
+}
+
+.st-cell {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 0.25rem 0.35rem;
+  background: rgba(var(--stage-color), 0.07);
+  border-left: 1px solid rgba(var(--stage-color), 0.25);
+  border-right: 1px solid rgba(var(--stage-color), 0.25);
+
+  &.st-fields {
+    gap: 0.4rem;
+    align-items: flex-end;
+    border-bottom: 1px solid rgba(var(--stage-color), 0.25);
+    border-radius: 0 0 6px 6px;
+  }
+}
+
+/* ---------- Penalties derived from the structure ---------- */
+.penalties {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+  padding-top: 0.4rem;
+  border-top: 1px dashed var(--bs-border-color);
+}
+
+.penalties-label {
+  font-size: 0.64rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--bs-secondary-color);
+  margin-right: 0.15rem;
+}
+
+.penalty {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  border: 1px solid rgba(220, 53, 69, 0.45);
+  background: rgba(220, 53, 69, 0.08);
+  cursor: help;
+
+  strong {
+    font-variant-numeric: tabular-nums;
+  }
+
+  &.zero {
+    border-color: rgba(25, 135, 84, 0.45);
+    background: rgba(25, 135, 84, 0.08);
+  }
+
+  &.neutral {
+    border-color: var(--bs-border-color);
+    background: var(--bs-body-bg);
+  }
+}
+
+.stepper.depth {
+  border-style: dashed;
 }
 
 @media (max-width: 700px) {

@@ -20,7 +20,7 @@ along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 import { coreEvents } from "@/core/events.mts";
 import { loadedCreatino } from "@/core/core.mjs";
 import { creator_ga } from "@/core/utils/creator_ga.mjs";
-import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import { getPipelineSnapshot, stageRoles } from "@/core/executor/pipeline.mts";
 import CacheInfo from "@/web/components/architecture/cache_memory/CacheInfo.vue";
 // document.app.$data.architecture.name = "RISCV Sail 32/64"
 
@@ -198,24 +198,11 @@ export default {
       return this.pipelineStageByAddress[key] || "";
     },
     getPipelineRowClass(stage) {
-      switch (stage) {
-        case "IF":
-          return "pipeline-row stage-if";
-        case "ID":
-          return "pipeline-row stage-id";
-        case "EX":
-          return "pipeline-row stage-ex";
-        case "MEM":
-          return "pipeline-row stage-mem";
-        case "WB":
-          return "pipeline-row stage-wb";
-        case "STALL":
-          return "pipeline-row stage-stall";
-        case "FLUSH":
-          return "pipeline-row stage-flush";
-        default:
-          return "";
-      }
+      if (stage === "STALL") return "pipeline-row stage-stall";
+      if (stage === "FLUSH") return "pipeline-row stage-flush";
+      // Sub-stages and merged stages ("EX2", "EX/MEM") take the colour of their first function.
+      const role = stageRoles(stage)[0];
+      return role ? `pipeline-row stage-${role.toLowerCase()}` : "";
     },
     pipelineRowClass(item) {
       if (!item || !this.showPipelineStageColors) return "";

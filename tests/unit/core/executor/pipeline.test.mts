@@ -5,7 +5,9 @@ import * as creator from "../../../../src/core/core.mjs";
 import { logger } from "../../../../src/core/utils/creator_logger.mjs";
 import {
     getDefaultPipelineConfig,
+    getPipelinePenalties,
     getPipelineSnapshot,
+    PIPELINE_PRESETS,
     recordPipelineInstruction,
     resetPipelineState,
     setPipelineConfig,
@@ -117,6 +119,20 @@ Deno.test("pipeline: unified memory only conflicts with loads/stores", () => {
     assertEquals(withLoad.line(4), ". . . . IF ID EX MEM WB");
 });
 
+Deno.test("pipeline: fetch waiting for memory while the pipeline is stalled is not counted twice", () => {
+    const s = simulate(
+        [["lw x1, 0(x2)"], ["sw x3, 0(x2)"], ["add x4, x1, x5"], ["add x6, x7, x8"], ["add x9, x10, x11"]],
+        { structuralUnifiedMemory: true, forwardingEnabled: false },
+    );
+    // I4 cannot fetch in C4 (lw in MEM) nor C5 (sw in MEM), but in C5 it would be held
+    // anyway behind the RAW stall of I3: only one cycle is caused by the memory port.
+    assertEquals(s.line(3), ". . IF ID STALL EX MEM WB");
+    assertEquals(s.line(4), ". . . . . IF ID EX MEM WB");
+    assertEquals(s.counters.stallsRAW, 1);
+    assertEquals(s.counters.stallsStructural, 1);
+    assertEquals(s.counters.totalCycles, 5 + 4 + s.counters.stallsTotal);
+});
+
 const takenBranch: Entry[] = [["beq x1, x2, 16", 16], ["add x3, x4, x5"]];
 
 Deno.test("pipeline: mispredict penalty depends on resolve stage", () => {
@@ -178,4 +194,79 @@ Deno.test("pipeline: rows keep the instruction kind and statistics type", () => 
     const [load, add] = getPipelineSnapshot().rows;
     assertEquals([load!.kind, load!.type], ["LOAD", "Memory access"]);
     assertEquals([add!.kind, add!.type], ["ALU", "Arithmetic integer"]);
+});
+
+/* ---------- Stage designs and sub-stages ---------- */
+
+const loadUse: Entry[] = [["lw a0, 0(sp)"], ["add x11, x10, x12"]];
+
+Deno.test("pipeline: 4-stage design forwards loads like ALU results (no load-use stall)", () => {
+    const s = simulate(loadUse, { layout: "merged4" });
+    assertEquals(s.stages.map(st => st.name), ["IF", "ID", "EX/MEM", "WB"]);
+    assertEquals(s.counters.stallsRAW, 0);
+    assertEquals(s.line(1), "IF ID EX/MEM WB");
+});
+
+Deno.test("pipeline: 3-stage design takes N + 2 cycles without stalls", () => {
+    const s = simulate(independent, { layout: "merged3" });
+    assertEquals(s.counters.totalCycles, 4 + 2);
+    assertEquals(s.counters.stallsTotal, 0);
+    assertEquals(s.line(2), ". IF ID EX/MEM/WB");
+});
+
+Deno.test("pipeline: splitting EX in two adds an ALU→ALU stall even with forwarding", () => {
+    const s = simulate(rawChain, { depthEX: 2 });
+    assertEquals(s.line(1), "IF ID EX1 EX2 MEM WB");
+    // I2 needs x1 at the start of EX1, but I1 only produces it at the end of EX2.
+    assertEquals(s.counters.stallsRAW, 1);
+    assertEquals(s.line(2), ". IF ID STALL EX1 EX2 MEM WB");
+});
+
+Deno.test("pipeline: a deeper fetch makes mispredicted branches cost more", () => {
+    const classic = simulate(takenBranch, { branchResolveStage: "EX" });
+    const deep = simulate(takenBranch, { branchResolveStage: "EX", depthIF: 2 });
+    assertEquals(classic.counters.branchPenaltyCycles, 2);
+    assertEquals(deep.counters.branchPenaltyCycles, 3);
+    assertEquals(deep.counters.flushCount, 3);
+});
+
+Deno.test("pipeline: R4000-like preset has 8 stages and a 3-cycle load-use delay", () => {
+    const s = simulate(loadUse, PIPELINE_PRESETS.r4000_8_stage.config);
+    assertEquals(s.stages.map(st => st.name), ["IF1", "IF2", "ID", "EX", "MEM1", "MEM2", "MEM3", "WB"]);
+    assertEquals(s.counters.stallsRAW, 3);
+});
+
+Deno.test("pipeline: stage depth is limited to 4 sub-stages", () => {
+    setPipelineConfig({ ...getDefaultPipelineConfig(), depthEX: 9 });
+    assertEquals(getPipelineSnapshot().config.depthEX, 4);
+    setPipelineConfig(getDefaultPipelineConfig());
+});
+
+Deno.test("pipeline: derived penalties match the simulated stalls", () => {
+    const configs: [string, Partial<PipelineConfig>][] = [
+        ...Object.entries(PIPELINE_PRESETS).map(
+            ([id, preset]) => [id, preset.config] as [string, Partial<PipelineConfig>],
+        ),
+        ["EX x2", { depthEX: 2 }],
+        ["IF x2, resolve ID", { depthIF: 2, branchResolveStage: "ID" }],
+        ["ID x3, resolve EX", { depthID: 3 }],
+        ["4-stage, no forwarding", { layout: "merged4", forwardingEnabled: false }],
+        ["3-stage, resolve IF", { layout: "merged3", branchResolveStage: "IF" }],
+        ["slow IF", { ifCycles: 2 }],
+        ["slow load, MEM x2", { memReadCycles: 3, depthMEM: 2 }],
+    ];
+    for (const [name, cfg] of configs) {
+        const full = { ...getDefaultPipelineConfig(), ...cfg };
+        const expected = getPipelinePenalties(full);
+        const simulated = {
+            loadUse: simulate(loadUse, cfg).counters.stallsRAW,
+            aluToAlu: simulate([["add x1, x2, x3"], ["sub x4, x1, x5"]], cfg).counters.stallsRAW,
+            mispredict: simulate(takenBranch, { ...cfg, branchPredictionPolicy: "static_not_taken" })
+                .counters.branchPenaltyCycles,
+            // Fill counts stages, so measure it with 1-cycle stages.
+            fill: simulate(independent, { ...cfg, ifCycles: 1, idCycles: 1, wbCycles: 1 }).counters
+                .totalCycles - independent.length,
+        };
+        assertEquals(expected, simulated, name);
+    }
 });

@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   getPipelineSnapshot,
+  stageRoles,
   type DependencyType,
+  type LogicalStage,
   type PipelineDependency,
 } from "@/core/executor/pipeline.mts";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
@@ -260,13 +262,15 @@ const relatedRowIds = computed(() => {
   return related;
 });
 
-function firstCycleOf(timeline: string[], token: string): number {
-  const idx = timeline.indexOf(token);
+/* Cycles where the instruction performs a function, whatever the stage is called
+ * ("EX", "EX2", "EX/MEM"...). -1 when it never does. */
+function firstCycleOf(timeline: string[], role: LogicalStage): number {
+  const idx = timeline.findIndex(token => stageRoles(token).includes(role));
   return idx < 0 ? -1 : idx + 1;
 }
 
-function lastCycleOf(timeline: string[], token: string): number {
-  const idx = timeline.lastIndexOf(token);
+function lastCycleOf(timeline: string[], role: LogicalStage): number {
+  const idx = timeline.findLastIndex(token => stageRoles(token).includes(role));
   return idx < 0 ? -1 : idx + 1;
 }
 
@@ -536,24 +540,11 @@ function visibleToken(token: string, cycle: number, _rowId: number): string {
 }
 
 function timelineCellClass(token: string) {
-  switch (token) {
-    case "IF":
-      return "tl-if";
-    case "ID":
-      return "tl-id";
-    case "EX":
-      return "tl-ex";
-    case "MEM":
-      return "tl-mem";
-    case "WB":
-      return "tl-wb";
-    case "STALL":
-      return "tl-stall";
-    case "FLUSH":
-      return "tl-flush";
-    default:
-      return "";
-  }
+  if (token === "STALL") return "tl-stall";
+  if (token === "FLUSH") return "tl-flush";
+  // Sub-stages and merged stages ("EX2", "EX/MEM") take the colour of their first function.
+  const role = stageRoles(token)[0];
+  return role ? `tl-${role.toLowerCase()}` : "";
 }
 
 function rowHasActiveToken(row: any): boolean {

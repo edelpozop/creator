@@ -25,6 +25,48 @@ import { coreEvents } from "../events.mts";
  */
 
 export type BranchResolveStage = "IF" | "ID" | "EX";
+
+/** The five classic functions every design implements, in program order. */
+export type LogicalStage = "IF" | "ID" | "EX" | "MEM" | "WB";
+export const LOGICAL_STAGES: LogicalStage[] = ["IF", "ID", "EX", "MEM", "WB"];
+
+/** Pipeline design: which functions share a physical stage. */
+export type PipelineLayout = "classic5" | "merged4" | "merged3";
+
+export const PIPELINE_LAYOUTS: Record<
+    PipelineLayout,
+    { label: string; description: string; groups: LogicalStage[][] }
+> = {
+    classic5: {
+        label: "5 stages",
+        description: "IF · ID · EX · MEM · WB",
+        groups: [["IF"], ["ID"], ["EX"], ["MEM"], ["WB"]],
+    },
+    merged4: {
+        label: "4 stages",
+        description: "IF · ID · EX+MEM · WB: memory is accessed with the ALU, so no load-use stall",
+        groups: [["IF"], ["ID"], ["EX", "MEM"], ["WB"]],
+    },
+    merged3: {
+        label: "3 stages",
+        description: "IF · ID · EX+MEM+WB: results are written in the execute stage (ARM7-like)",
+        groups: [["IF"], ["ID"], ["EX", "MEM", "WB"]],
+    },
+};
+
+export const MAX_STAGE_DEPTH = 4;
+
+/** One physical pipeline stage (a slot that holds one instruction per cycle). */
+export type PhysicalStage = {
+    /** Timeline token: "EX", "EX2", "EX/MEM"... */
+    name: string;
+    /** Functions performed in this stage. */
+    roles: LogicalStage[];
+    /** Index of the design group it belongs to. */
+    group: number;
+    /** Last sub-stage of its group: where the group's extra latency is spent. */
+    last: boolean;
+};
 export type BranchPredictionPolicy = "static_not_taken" | "static_taken";
 
 export type PipelineConfig = {
@@ -33,6 +75,14 @@ export type PipelineConfig = {
     branchResolveStage: BranchResolveStage;
     branchPredictionPolicy: BranchPredictionPolicy;
     structuralUnifiedMemory: boolean;
+    /** Design (which functions share a stage). */
+    layout: PipelineLayout;
+    /** Pipelined sub-stages per design group, keyed by the group's first function. */
+    depthIF: number;
+    depthID: number;
+    depthEX: number;
+    depthMEM: number;
+    depthWB: number;
     ifCycles: number;
     idCycles: number;
     exAluCycles: number;
@@ -94,17 +144,157 @@ type PipelineSnapshot = {
     counters: PipelineCounters;
     rows: PipelineRow[];
     dependencies: PipelineDependency[];
+    /** Physical stages of the current design, in order. */
+    stages: PhysicalStage[];
     revealCycleLimit: number | null;
     phaseSteppingActive: boolean;
     nextFetchCycle: number;
 };
 
-type StageName = "IF" | "ID" | "EX" | "MEM" | "WB";
-const STAGES: StageName[] = ["IF", "ID", "EX", "MEM", "WB"];
+/** Cycle at which an instruction enters each physical stage, plus the cycle after the last ends. */
+type StageTimes = { t: number[]; done: number };
+/** Cycles each physical stage takes for one instruction. */
+type StageLatencies = number[];
 
-/** Cycle at which an instruction enters each stage, plus the cycle after WB ends. */
-type StageTimes = Record<StageName, number> & { done: number };
-type StageLatencies = Record<StageName, number>;
+type DepthKey = "depthIF" | "depthID" | "depthEX" | "depthMEM" | "depthWB";
+const depthKey = (stage: LogicalStage): DepthKey => `depth${stage}` as DepthKey;
+
+/** Physical stages of a configuration: each design group split into its depth. */
+export function getPipelineStages(cfg: PipelineConfig = config): PhysicalStage[] {
+    const groups = (PIPELINE_LAYOUTS[cfg.layout] ?? PIPELINE_LAYOUTS.classic5).groups;
+    const stages: PhysicalStage[] = [];
+    groups.forEach((roles, group) => {
+        const base = roles.join("/");
+        const depth = cfg[depthKey(roles[0]!)] ?? 1;
+        for (let i = 1; i <= depth; i += 1) {
+            stages.push({
+                name: depth > 1 ? `${base}${i}` : base,
+                roles,
+                group,
+                last: i === depth,
+            });
+        }
+    });
+    return stages;
+}
+
+/** Functions of a timeline token ("EX2" → [EX], "EX/MEM" → [EX, MEM], "STALL" → []). */
+export function stageRoles(token: string): LogicalStage[] {
+    return token
+        .replace(/\d+$/, "")
+        .split("/")
+        .filter((part): part is LogicalStage => (LOGICAL_STAGES as string[]).includes(part));
+}
+
+/** Cycles of each physical stage: one per sub-stage, the group's extra latency on its last one. */
+function stageLatencies(
+    stages: PhysicalStage[],
+    roleLatency: Record<LogicalStage, number>,
+): StageLatencies {
+    return stages.map(stage =>
+        stage.last ? 1 + stage.roles.reduce((sum, role) => sum + roleLatency[role] - 1, 0) : 1,
+    );
+}
+
+const firstIndexOf = (stages: PhysicalStage[], role: LogicalStage) =>
+    stages.findIndex(stage => stage.roles.includes(role));
+const lastIndexOf = (stages: PhysicalStage[], role: LogicalStage) =>
+    stages.findLastIndex(stage => stage.roles.includes(role));
+
+export type PipelinePenalties = {
+    /** Stalls of an instruction that uses the result of the load right before it. */
+    loadUse: number;
+    /** Stalls between two dependent ALU instructions in a row. */
+    aluToAlu: number;
+    /** Cycles lost by a mispredicted branch (independent operands). */
+    mispredict: number;
+    /** Cycles until the first instruction completes: number of stages - 1 extra cycles. */
+    fill: number;
+};
+
+/**
+ * Hazard costs that follow from a configuration, with no other stalls around. They
+ * replay the scheduler's rules for two instructions on an empty pipeline (tests check
+ * they agree with simulation):
+ *  - A dependent instruction's first EX sub-stage needs the value produced at the end of
+ *    the last EX sub-stage (last MEM one for loads) with forwarding, or at the end of
+ *    the pipeline without it. Waiting for a busy stage is structural, not RAW.
+ *  - A mispredicted branch refetches when it leaves its resolve stage; the successor then
+ *    reaches ID that much later than a sequential fetch would.
+ */
+export function getPipelinePenalties(cfg: PipelineConfig = config): PipelinePenalties {
+    const stages = getPipelineStages(cfg);
+    const n = stages.length;
+    const latencies = (memCycles: number) =>
+        stageLatencies(stages, {
+            IF: cfg.ifCycles,
+            ID: cfg.idCycles,
+            EX: cfg.exAluCycles,
+            MEM: memCycles,
+            WB: cfg.wbCycles,
+        });
+    const alu = latencies(1);
+    const load = latencies(cfg.memReadCycles);
+    const prefix = (list: number[]) => list.map((_, k) => list.slice(0, k).reduce((a, b) => a + b, 0));
+
+    const exFirst = firstIndexOf(stages, "EX");
+    const exLast = lastIndexOf(stages, "EX");
+    const memLast = lastIndexOf(stages, "MEM");
+
+    /**
+     * Stalls of an ALU consumer right behind `producer` (same rules as the scheduler,
+     * empty pipeline): it enters stage k when it has finished k-1 and the producer has
+     * left k; its first EX sub-stage also waits for the value. Waiting for a busy stage
+     * is structural, so only what the value adds on top is a RAW stall.
+     */
+    const rawDelay = (producer: number[], valueStage: number): number => {
+        const p = prefix(producer);
+        const leave = (k: number) => (k + 1 < n ? p[k + 1]! : p[n - 1]! + producer[n - 1]!);
+        let c = leave(0);
+        for (let k = 1; k <= exFirst; k += 1) c = Math.max(c + alu[k - 1]!, leave(k));
+        const ready = cfg.forwardingEnabled
+            ? p[valueStage]! + producer[valueStage]!
+            : p[n - 1]! + producer[n - 1]!;
+        return Math.max(0, ready - c);
+    };
+
+    // Branch fetched at 0 with no stalls: the sequential successor is fetched after the
+    // first stage, the redirected one when the branch leaves its resolve stage.
+    const b = prefix(alu);
+    const branch: StageTimes = { t: b, done: b[n - 1]! + alu[n - 1]! };
+    const sequentialFetch = alu[0]!;
+    const redirect = Math.max(leaveOf(branch, lastIndexOf(stages, cfg.branchResolveStage)), sequentialFetch);
+
+    return {
+        loadUse: rawDelay(load, memLast),
+        aluToAlu: rawDelay(alu, exLast),
+        mispredict:
+            successorDone(stages, branch, redirect, cfg) - successorDone(stages, branch, sequentialFetch, cfg),
+        fill: n - 1,
+    };
+}
+
+/** Cycle in which an instruction leaves physical stage `k` (enters the next one). */
+const leaveOf = (times: StageTimes, k: number) =>
+    k + 1 < times.t.length ? times.t[k + 1]! : times.done;
+
+/**
+ * Cycle in which the instruction after a control instruction completes if fetched at
+ * `fetch`: it enters each stage when it has finished the previous one and the control
+ * instruction (`ahead`) has left it. Assumes 1-cycle ALU behaviour for the successor.
+ */
+function successorDone(stages: PhysicalStage[], ahead: StageTimes, fetch: number, cfg = config): number {
+    const lat = stageLatencies(stages, {
+        IF: cfg.ifCycles,
+        ID: cfg.idCycles,
+        EX: cfg.exAluCycles,
+        MEM: 1,
+        WB: cfg.wbCycles,
+    });
+    let at = fetch;
+    for (let k = 1; k < stages.length; k += 1) at = Math.max(at + lat[k - 1]!, leaveOf(ahead, k));
+    return at + lat[stages.length - 1]!;
+}
 
 export type InstructionKind = "ALU" | "LOAD" | "STORE" | "BRANCH" | "JUMP";
 
@@ -131,6 +321,12 @@ const defaultConfig: PipelineConfig = {
     branchResolveStage: "EX",
     branchPredictionPolicy: "static_not_taken",
     structuralUnifiedMemory: false,
+    layout: "classic5",
+    depthIF: 1,
+    depthID: 1,
+    depthEX: 1,
+    depthMEM: 1,
+    depthWB: 1,
     ifCycles: 1,
     idCycles: 1,
     exAluCycles: 1,
@@ -146,7 +342,32 @@ export type PipelinePresetId =
     | "no_forwarding"
     | "early_branch"
     | "multicycle_units"
-    | "high_memory_latency_lab";
+    | "high_memory_latency_lab"
+    | "four_stage"
+    | "three_stage"
+    | "r4000_8_stage";
+
+/** Classic 5-stage timing every preset starts from. */
+const classicTiming: Omit<PipelineConfig, "enabled"> = {
+    forwardingEnabled: true,
+    branchResolveStage: "EX",
+    branchPredictionPolicy: "static_not_taken",
+    structuralUnifiedMemory: false,
+    layout: "classic5",
+    depthIF: 1,
+    depthID: 1,
+    depthEX: 1,
+    depthMEM: 1,
+    depthWB: 1,
+    ifCycles: 1,
+    idCycles: 1,
+    exAluCycles: 1,
+    exMulCycles: 1,
+    exDivCycles: 1,
+    memReadCycles: 1,
+    memWriteCycles: 1,
+    wbCycles: 1,
+};
 
 export const PIPELINE_PRESETS: Record<
     PipelinePresetId,
@@ -155,92 +376,50 @@ export const PIPELINE_PRESETS: Record<
     classic_5_stage: {
         label: "Classic 5-stage",
         description: "Forwarding, branches resolved in EX, all latencies 1.",
-        config: {
-            forwardingEnabled: true,
-            branchResolveStage: "EX",
-            branchPredictionPolicy: "static_not_taken",
-            structuralUnifiedMemory: false,
-            ifCycles: 1,
-            idCycles: 1,
-            exAluCycles: 1,
-            exMulCycles: 1,
-            exDivCycles: 1,
-            memReadCycles: 1,
-            memWriteCycles: 1,
-            wbCycles: 1,
-        },
+        config: { ...classicTiming },
     },
     no_forwarding: {
         label: "No forwarding",
         description: "Classic pipeline without bypass: every RAW waits for WB.",
-        config: {
-            forwardingEnabled: false,
-            branchResolveStage: "EX",
-            branchPredictionPolicy: "static_not_taken",
-            structuralUnifiedMemory: false,
-            ifCycles: 1,
-            idCycles: 1,
-            exAluCycles: 1,
-            exMulCycles: 1,
-            exDivCycles: 1,
-            memReadCycles: 1,
-            memWriteCycles: 1,
-            wbCycles: 1,
-        },
+        config: { ...classicTiming, forwardingEnabled: false },
     },
     early_branch: {
         label: "Early branch (ID)",
         description: "Branches resolved in ID: smaller penalty, extra RAW stalls on compares.",
-        config: {
-            forwardingEnabled: true,
-            branchResolveStage: "ID",
-            branchPredictionPolicy: "static_not_taken",
-            structuralUnifiedMemory: false,
-            ifCycles: 1,
-            idCycles: 1,
-            exAluCycles: 1,
-            exMulCycles: 1,
-            exDivCycles: 1,
-            memReadCycles: 1,
-            memWriteCycles: 1,
-            wbCycles: 1,
-        },
+        config: { ...classicTiming, branchResolveStage: "ID" },
     },
     multicycle_units: {
         label: "Multi-cycle MUL/DIV",
         description: "Non-pipelined multiplier (4) and divider (10): structural stalls in EX.",
-        config: {
-            forwardingEnabled: true,
-            branchResolveStage: "EX",
-            branchPredictionPolicy: "static_not_taken",
-            structuralUnifiedMemory: false,
-            ifCycles: 1,
-            idCycles: 1,
-            exAluCycles: 1,
-            exMulCycles: 4,
-            exDivCycles: 10,
-            memReadCycles: 1,
-            memWriteCycles: 1,
-            wbCycles: 1,
-        },
+        config: { ...classicTiming, exMulCycles: 4, exDivCycles: 10 },
     },
     high_memory_latency_lab: {
         label: "Slow unified memory",
         description: "Single memory port shared by IF and MEM, 3-cycle data accesses.",
         config: {
-            forwardingEnabled: true,
-            branchResolveStage: "EX",
-            branchPredictionPolicy: "static_not_taken",
+            ...classicTiming,
             structuralUnifiedMemory: true,
-            ifCycles: 1,
-            idCycles: 1,
-            exAluCycles: 1,
             exMulCycles: 2,
             exDivCycles: 4,
             memReadCycles: 3,
             memWriteCycles: 3,
-            wbCycles: 1,
         },
+    },
+    four_stage: {
+        label: "4-stage (EX+MEM)",
+        description: "Memory accessed in the execute stage: loads forward like ALU results.",
+        config: { ...classicTiming, layout: "merged4" },
+    },
+    three_stage: {
+        label: "3-stage (ARM7-like)",
+        description: "Fetch, decode and a single execute stage that also accesses memory and writes back.",
+        config: { ...classicTiming, layout: "merged3" },
+    },
+    r4000_8_stage: {
+        label: "8-stage (R4000-like)",
+        description:
+            "Fetch split in 2 and memory in 3 sub-stages (IF IS RF EX DF DS TC WB): longer load-use and branch penalties.",
+        config: { ...classicTiming, depthIF: 2, depthMEM: 3 },
     },
 };
 
@@ -463,6 +642,9 @@ export function setPipelineConfig(partial: Partial<PipelineConfig>): void {
     const previous = config;
     const resolve = partial.branchResolveStage ?? config.branchResolveStage;
     const policy = partial.branchPredictionPolicy ?? config.branchPredictionPolicy;
+    const layout = partial.layout ?? config.layout;
+    const depth = (key: DepthKey) =>
+        Math.min(MAX_STAGE_DEPTH, clampCycles(partial[key] ?? config[key], previous[key]));
 
     config = {
         enabled: Boolean(partial.enabled ?? config.enabled),
@@ -473,6 +655,12 @@ export function setPipelineConfig(partial: Partial<PipelineConfig>): void {
         branchResolveStage: ["IF", "ID", "EX"].includes(resolve) ? resolve : "EX",
         branchPredictionPolicy:
             policy === "static_taken" ? "static_taken" : "static_not_taken",
+        layout: layout in PIPELINE_LAYOUTS ? layout : "classic5",
+        depthIF: depth("depthIF"),
+        depthID: depth("depthID"),
+        depthEX: depth("depthEX"),
+        depthMEM: depth("depthMEM"),
+        depthWB: depth("depthWB"),
         ifCycles: clampCycles(partial.ifCycles ?? config.ifCycles, previous.ifCycles),
         idCycles: clampCycles(partial.idCycles ?? config.idCycles, previous.idCycles),
         exAluCycles: clampCycles(partial.exAluCycles ?? config.exAluCycles, previous.exAluCycles),
@@ -533,6 +721,7 @@ export function getPipelineSnapshot(): PipelineSnapshot & { events: string[] } {
         config: getPipelineConfig(),
         counters: { ...counters },
         dependencies: dependencies.map(dep => ({ ...dep })),
+        stages: getPipelineStages(),
         revealCycleLimit,
         phaseSteppingActive,
         nextFetchCycle,
@@ -607,12 +796,18 @@ function setTokens(row: PipelineRow, token: string, start: number, end: number):
 }
 
 /** Writes stage tokens (and STALL for extra cycles in a stage) up to `cutoff` (exclusive). */
-function paintRow(row: PipelineRow, times: StageTimes, lat: StageLatencies, cutoff = Infinity): void {
-    STAGES.forEach((stage, idx) => {
-        const enter = times[stage];
-        const leave = idx < STAGES.length - 1 ? times[STAGES[idx + 1]!] : times.done;
-        const workEnd = Math.min(enter + lat[stage], leave);
-        setTokens(row, stage, Math.min(enter, cutoff), Math.min(workEnd, cutoff));
+function paintRow(
+    row: PipelineRow,
+    stages: PhysicalStage[],
+    times: StageTimes,
+    lat: StageLatencies,
+    cutoff = Infinity,
+): void {
+    stages.forEach((stage, k) => {
+        const enter = times.t[k]!;
+        const leave = leaveOf(times, k);
+        const workEnd = Math.min(enter + lat[k]!, leave);
+        setTokens(row, stage.name, Math.min(enter, cutoff), Math.min(workEnd, cutoff));
         setTokens(row, "STALL", Math.min(workEnd, cutoff), Math.min(leave, cutoff));
     });
 }
@@ -625,27 +820,36 @@ function rangeOverlaps(set: Set<number>, start: number, duration: number): boole
 }
 
 /** Schedules a wrong-path instruction that only flows until `redirect`. */
-function scheduleFlushedRow(prev: StageTimes, fetchAt: number, redirect: number, pc: string): StageTimes {
-    const lat: StageLatencies = {
+function scheduleFlushedRow(
+    stages: PhysicalStage[],
+    prev: StageTimes,
+    fetchAt: number,
+    redirect: number,
+    pc: string,
+): StageTimes {
+    const lat = stageLatencies(stages, {
         IF: config.ifCycles,
         ID: config.idCycles,
         EX: config.exAluCycles,
         MEM: 1,
         WB: config.wbCycles,
+    });
+    // In order: a stage is entered once the previous instruction has left it. Wrong-path
+    // fetches also read memory, so with a unified memory they wait for the port too.
+    const idFirst = firstIndexOf(stages, "ID");
+    const waitForPort = (k: number, start: number) => {
+        let at = start;
+        while (config.structuralUnifiedMemory && k < idFirst && rangeOverlaps(memPortBusy, at, lat[k]!)) {
+            at += 1;
+        }
+        return at;
     };
-    const ifStart = Math.max(fetchAt, prev.ID);
-    const idStart = Math.max(ifStart + lat.IF, prev.EX);
-    const exStart = Math.max(idStart + lat.ID, prev.MEM);
-    const memStart = Math.max(exStart + lat.EX, prev.WB);
-    const wbStart = Math.max(memStart + lat.MEM, prev.done);
-    const times: StageTimes = {
-        IF: ifStart,
-        ID: idStart,
-        EX: exStart,
-        MEM: memStart,
-        WB: wbStart,
-        done: wbStart + lat.WB,
-    };
+    const t: number[] = [waitForPort(0, Math.max(fetchAt, leaveOf(prev, 0)))];
+    for (let k = 1; k < stages.length; k += 1) {
+        t.push(waitForPort(k, Math.max(t[k - 1]! + lat[k - 1]!, leaveOf(prev, k))));
+    }
+    const last = stages.length - 1;
+    const times: StageTimes = { t, done: t[last]! + lat[last]! };
 
     const row: PipelineRow = {
         id: nextFlushedId--,
@@ -654,7 +858,7 @@ function scheduleFlushedRow(prev: StageTimes, fetchAt: number, redirect: number,
         timeline: [],
         flushed: true,
     };
-    paintRow(row, times, lat, redirect);
+    paintRow(row, stages, times, lat, redirect);
     setTokens(row, "FLUSH", redirect, redirect + 1);
     rows.push(row);
     return times;
@@ -709,51 +913,104 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
     const needsRegsForResolve = kind === "BRANCH" || (kind === "JUMP" && parsed.indirect);
     const resolvesInID = needsRegsForResolve && config.branchResolveStage === "ID";
 
-    const lat: StageLatencies = {
+    const stages = getPipelineStages();
+    const n = stages.length;
+    const lat = stageLatencies(stages, {
         IF: config.ifCycles,
         ID: config.idCycles,
         EX: exLatency(parsed),
         MEM: memLatency(kind),
         WB: config.wbCycles,
-    };
+    });
+    const idFirst = firstIndexOf(stages, "ID");
+    const exFirst = firstIndexOf(stages, "EX");
+    const exLast = lastIndexOf(stages, "EX");
+    const memFirst = firstIndexOf(stages, "MEM");
+    const memLast = lastIndexOf(stages, "MEM");
 
-    const prev: StageTimes = prevTimes ?? { IF: 0, ID: 0, EX: 0, MEM: 0, WB: 0, done: 0 };
-    const pLat: StageLatencies = prevLat ?? { IF: 0, ID: 0, EX: 0, MEM: 0, WB: 0 };
+    // Previous instruction (possibly scheduled with another design: missing stages = 0).
+    const prev: StageTimes = prevTimes ?? { t: [], done: 0 };
+    const prevEnter = (k: number) => prev.t[k] ?? 0;
+    const prevLeave = (k: number) => (k + 1 < prev.t.length ? prev.t[k + 1]! : prev.done);
+    const prevLatency = (k: number) => prevLat?.[k] ?? 0;
 
     // --- IF: wait for the fetch unit and, with unified memory, for the memory port.
-    let ifStart = Math.max(nextFetchCycle, prev.ID, 1);
-    let structIF = 0;
-    if (config.structuralUnifiedMemory) {
-        while (rangeOverlaps(memPortBusy, ifStart, lat.IF)) {
-            ifStart += 1;
-            structIF += 1;
+    // Every fetch sub-stage reads memory, so each one waits for a free port (an
+    // instruction held in IF1 may reach IF2 when a load is using memory).
+    // The stall is counted later, as the delay it really causes (see below).
+    let structIFAt = -1;
+    const waitForMemoryPort = (stage: number, start: number): number => {
+        if (!config.structuralUnifiedMemory || stage >= idFirst) return start;
+        let at = start;
+        while (rangeOverlaps(memPortBusy, at, lat[stage]!)) {
+            if (structIFAt < 0) structIFAt = at;
+            at += 1;
         }
-    }
+        return at;
+    };
+    const fetchFrom = Math.max(nextFetchCycle, prevLeave(0), 1);
+    const ifStart = waitForMemoryPort(0, fetchFrom);
 
-    // --- ID: wait until the previous instruction has moved on to EX.
-    const idStart = Math.max(ifStart + lat.IF, prev.EX);
-
-    recordDependencies(parsed, id, idStart);
-
-    // --- EX: operands (RAW) and EX unit availability (structural).
-    const exNatural = idStart + lat.ID;
-    const exStruct = prev.MEM;
+    // --- Following stages, in order: an instruction enters stage k when it has finished
+    // stage k-1 and the previous instruction has left stage k. The first EX sub-stage
+    // also waits for its source operands (RAW).
+    const t: number[] = [ifStart];
+    const natural: number[] = [ifStart];
+    let exNatural = 0;
     let operandsReady = 0;
+    let rawStall = 0;
     let rawProducer: { reg: string; from: ProducerInfo } | null = null;
 
-    for (const src of parsed.src) {
-        const producer = producers.get(src);
-        if (!producer) continue;
-        let ready = config.forwardingEnabled ? producer.availForward : producer.availRegFile;
-        // A branch compared in ID needs the bypassed value one cycle earlier.
-        if (resolvesInID && config.forwardingEnabled) ready += 1;
-        if (ready > operandsReady) {
-            operandsReady = ready;
-            rawProducer = { reg: src, from: producer };
+    for (let k = 1; k < n; k += 1) {
+        const nat = t[k - 1]! + lat[k - 1]!;
+        const struct = prevLeave(k);
+        let start = waitForMemoryPort(k, Math.max(nat, struct));
+
+        if (k === idFirst) recordDependencies(parsed, id, start);
+
+        if (k === exFirst) {
+            for (const src of parsed.src) {
+                const producer = producers.get(src);
+                if (!producer) continue;
+                let ready = config.forwardingEnabled ? producer.availForward : producer.availRegFile;
+                // A branch compared in ID needs the bypassed value one cycle earlier.
+                if (resolvesInID && config.forwardingEnabled) ready += 1;
+                if (ready > operandsReady) {
+                    operandsReady = ready;
+                    rawProducer = { reg: src, from: producer };
+                }
+            }
+            exNatural = nat;
+            rawStall = Math.max(0, operandsReady - start);
+            start = Math.max(start, operandsReady);
         }
+
+        t.push(start);
+        natural.push(nat);
     }
 
-    const exStart = Math.max(exNatural, exStruct, operandsReady);
+    const times: StageTimes = { t, done: t[n - 1]! + lat[n - 1]! };
+    const exStart = t[exFirst]!;
+
+    // Unified memory: the port only costs what it really delays the instruction. The
+    // same instruction is scheduled again with a free port; the port stall is the
+    // difference in completion not explained by its own RAW wait. Waiting while the
+    // pipeline is stalled anyway (e.g. behind a RAW stall) is not a new cause and is
+    // already counted on the instruction that caused it.
+    let structIF = 0;
+    if (structIFAt >= 0) {
+        let at = fetchFrom;
+        let rawWithoutPort = 0;
+        for (let k = 1; k < n; k += 1) {
+            at = Math.max(at + lat[k - 1]!, prevLeave(k));
+            if (k === exFirst) {
+                rawWithoutPort = Math.max(0, operandsReady - at);
+                at = Math.max(at, operandsReady);
+            }
+        }
+        const doneWithoutPort = at + lat[n - 1]!;
+        structIF = Math.max(0, times.done - rawStall - (doneWithoutPort - rawWithoutPort));
+    }
 
     // The bypass is really used only if the register file did not have the value yet.
     const bypassed = config.forwardingEnabled
@@ -762,28 +1019,24 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
               .filter((b): b is { reg: string; from: ProducerInfo } =>
                   b.from !== undefined && b.from.availRegFile > exStart - (resolvesInID ? 1 : 0))
         : [];
-    // Only waiting caused by the previous instruction *working* in EX is a structural
-    // hazard; extra waiting because it was itself stalled is propagated, not a new cause.
-    const structEX = Math.max(0, Math.min(prev.EX + pLat.EX, exStruct) - exNatural);
-    const rawStall = Math.max(0, operandsReady - Math.max(exNatural, exStruct));
 
-    // --- MEM / WB: wait for the previous instruction to free the stage.
-    const memNatural = exStart + lat.EX;
-    const memStart = Math.max(memNatural, prev.WB);
-    const structMEM = Math.max(0, Math.min(prev.MEM + pLat.MEM, prev.WB) - memNatural);
-
-    const wbNatural = memStart + lat.MEM;
-    const wbStart = Math.max(wbNatural, prev.done);
-    const structWB = Math.max(0, prev.done - wbNatural);
-
-    const times: StageTimes = {
-        IF: ifStart,
-        ID: idStart,
-        EX: exStart,
-        MEM: memStart,
-        WB: wbStart,
-        done: wbStart + lat.WB,
-    };
+    // Structural waits in EX/MEM/WB stages. Only waiting caused by the previous
+    // instruction *working* in the stage is a structural hazard; extra waiting because
+    // it was itself stalled is propagated, not a new cause.
+    const structuralStages: [number, number, string][] = [];
+    for (let k = 1; k < n; k += 1) {
+        const roles = stages[k]!.roles;
+        const what = roles.includes("EX")
+            ? "functional unit busy"
+            : roles.includes("MEM")
+              ? "memory stage busy"
+              : roles.includes("WB")
+                ? "write-back port busy"
+                : null;
+        if (!what) continue;
+        const wait = Math.max(0, Math.min(prevEnter(k) + prevLatency(k), prevLeave(k)) - natural[k]!);
+        structuralStages.push([wait, natural[k]!, `${stages[k]!.name} (${what})`]);
+    }
 
     const row: PipelineRow = {
         id,
@@ -793,7 +1046,7 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         kind,
         type: committed.instructionType,
     };
-    paintRow(row, times, lat);
+    paintRow(row, stages, times, lat);
     rows.push(row);
 
     // --- Hazard accounting.
@@ -815,10 +1068,8 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
     }
 
     const structural: [number, number, string][] = [
-        [structIF, ifStart - structIF, "IF (memory port busy with a data access)"],
-        [structEX, exNatural, "EX (functional unit busy)"],
-        [structMEM, memNatural, "MEM (memory stage busy)"],
-        [structWB, wbNatural, "WB (write-back port busy)"],
+        [structIF, structIFAt, "IF (memory port busy with a data access)"],
+        ...structuralStages,
     ];
     for (const [cycles, at, where] of structural) {
         if (cycles <= 0) continue;
@@ -831,7 +1082,9 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
     for (const dst of parsed.dst) {
         producers.set(dst, {
             id,
-            availForward: kind === "LOAD" ? memStart + lat.MEM : exStart + lat.EX,
+            // Bypassable once the last EX sub-stage (last MEM one for loads) has worked.
+            availForward:
+                kind === "LOAD" ? t[memLast]! + lat[memLast]! : t[exLast]! + lat[exLast]!,
             availRegFile: times.done,
             isLoad: kind === "LOAD",
         });
@@ -842,22 +1095,24 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
     doneCycleById.set(id, times.done);
 
     if (isMemAccess) {
-        for (let c = memStart; c < memStart + lat.MEM; c += 1) memPortBusy.add(c);
+        for (let c = t[memFirst]!; c < t[memLast]! + lat[memLast]!; c += 1) memPortBusy.add(c);
     }
 
     // --- Control flow.
     const bytesPerWord = BigInt(WORDSIZE / BYTESIZE);
     const fallThroughPC = committed.pcBefore + bytesPerWord * BigInt(committed.nwords ?? 1);
-    const sequentialFetch = ifStart + lat.IF;
+    const sequentialFetch = ifStart + lat[0]!;
     let redirect = sequentialFetch;
 
     if (isControl) {
         counters.hazardControl += 1;
         const taken = committed.pcAfter !== fallThroughPC;
+        // A function is done when the instruction leaves its last sub-stage.
+        const roleEnd = (role: LogicalStage) => leaveOf(times, lastIndexOf(stages, role));
         const stageEnd: Record<BranchResolveStage, number> = {
-            IF: idStart,
-            ID: exStart,
-            EX: memStart,
+            IF: roleEnd("IF"),
+            ID: roleEnd("ID"),
+            EX: roleEnd("EX"),
         };
         const resolveEnd = stageEnd[config.branchResolveStage];
         // Direct targets (pc + offset) are known once decoded.
@@ -893,10 +1148,11 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         }
 
         redirect = Math.max(redirect, sequentialFetch);
-        // Penalty = how much later the successor reaches ID than it would without the
-        // control hazard (cycles the branch already lost to RAW stalls are not re-counted).
-        const successorID = (fetch: number) => Math.max(fetch + config.ifCycles, exStart);
-        const penalty = successorID(redirect) - successorID(sequentialFetch);
+        // Penalty = how much later the successor completes than it would without the
+        // control hazard. It flows behind the branch through every stage, so cycles it
+        // would have waited anyway (e.g. the branch stalled for a RAW in a later ID
+        // sub-stage) are not counted again.
+        const penalty = successorDone(stages, times, redirect) - successorDone(stages, times, sequentialFetch);
 
         if (penalty > 0) {
             counters.branchPenaltyCycles += penalty;
@@ -910,19 +1166,20 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
                 let ghostPC = fallThroughPC;
                 while (fetchAt < redirect && flushed < 16) {
                     const ghostTimes = scheduleFlushedRow(
+                        stages,
                         ghostPrev,
                         fetchAt,
                         redirect,
                         `0x${ghostPC.toString(16)}`,
                     );
-                    if (ghostTimes.IF >= redirect) {
+                    if (ghostTimes.t[0]! >= redirect) {
                         rows.pop();
                         nextFlushedId += 1;
                         break;
                     }
                     flushed += 1;
                     ghostPrev = ghostTimes;
-                    fetchAt = ghostTimes.ID;
+                    fetchAt = leaveOf(ghostTimes, 0);
                     ghostPC += bytesPerWord;
                 }
                 counters.flushCount += flushed;
@@ -938,7 +1195,7 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         }
     }
 
-    nextFetchCycle = Math.max(redirect, ifStart + lat.IF);
+    nextFetchCycle = Math.max(redirect, ifStart + lat[0]!);
     prevTimes = times;
     prevLat = lat;
 

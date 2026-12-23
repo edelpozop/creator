@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import {
+  getPipelineSnapshot,
+  type LogicalStage,
+} from "@/core/executor/pipeline.mts";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
 import { displayedCycle, liveCycle, pinCycle, pinnedCycle } from "./pipelineCycle";
 
@@ -15,17 +18,32 @@ const props = defineProps({
   },
 });
 
-const STAGES = [
-  { name: "IF", title: "Instruction Fetch", cls: "st-if" },
-  { name: "ID", title: "Instruction Decode", cls: "st-id" },
-  { name: "EX", title: "Execute", cls: "st-ex" },
-  { name: "MEM", title: "Memory Access", cls: "st-mem" },
-  { name: "WB", title: "Write Back", cls: "st-wb" },
-] as const;
-type StageName = (typeof STAGES)[number]["name"];
-const STAGE_NAMES = new Set<string>(STAGES.map(s => s.name));
+const ROLE_TITLES: Record<LogicalStage, string> = {
+  IF: "Instruction Fetch",
+  ID: "Instruction Decode",
+  EX: "Execute",
+  MEM: "Memory Access",
+  WB: "Write Back",
+};
 
 const snapshot = ref(getPipelineSnapshot());
+
+/** Physical stages of the current design ("IF1", "IF2", "EX/MEM"...), with display data. */
+const stages = computed(() =>
+  snapshot.value.stages.map(stage => ({
+    name: stage.name,
+    roles: stage.roles,
+    title: stage.roles.map(role => ROLE_TITLES[role]).join(" + "),
+    cls: `st-${stage.roles[0]!.toLowerCase()}`,
+  })),
+);
+const stageNames = computed(() => new Set(stages.value.map(stage => stage.name)));
+/** First stage that executes: operands are bypassed into it. */
+const firstExecuteStage = computed(
+  () => stages.value.find(stage => stage.roles.includes("EX"))?.name ?? "",
+);
+/** Many stages: narrower boxes without the long title. */
+const compact = computed(() => stages.value.length > 6);
 
 function refresh() {
   snapshot.value = getPipelineSnapshot();
@@ -92,12 +110,12 @@ function runInfo(timeline: string[], idx: number, token: string) {
 }
 
 /** Stage the instruction was in before a STALL/FLUSH token at `idx`. */
-function stageBefore(timeline: string[], idx: number): StageName {
+function stageBefore(timeline: string[], idx: number): string {
   for (let j = idx - 1; j >= 0; j -= 1) {
     const token = timeline[j] ?? "";
-    if (STAGE_NAMES.has(token)) return token as StageName;
+    if (stageNames.value.has(token)) return token;
   }
-  return "IF";
+  return stages.value[0]?.name ?? "";
 }
 
 type Occupant = {
@@ -126,7 +144,8 @@ function stallReason(id: number, upTo: number): string {
 }
 
 const occupancy = computed(() => {
-  const byStage: Record<StageName, Occupant[]> = { IF: [], ID: [], EX: [], MEM: [], WB: [] };
+  const byStage: Record<string, Occupant[]> = {};
+  for (const stage of stages.value) byStage[stage.name] = [];
   const c = cycle.value;
   if (c <= 0) return byStage;
   const idx = c - 1;
@@ -137,7 +156,7 @@ const occupancy = computed(() => {
     const token = row.timeline[idx];
     if (!token) continue;
 
-    let stage: StageName;
+    let stage: string;
     let status: Occupant["status"] = "work";
     let run = { step: 1, total: 1 };
     if (token === "STALL") {
@@ -147,8 +166,8 @@ const occupancy = computed(() => {
     } else if (token === "FLUSH") {
       stage = stageBefore(row.timeline, idx);
       status = "flush";
-    } else if (STAGE_NAMES.has(token)) {
-      stage = token as StageName;
+    } else if (stageNames.value.has(token)) {
+      stage = token;
       run = runInfo(row.timeline, idx, token);
     } else {
       continue;
@@ -156,7 +175,7 @@ const occupancy = computed(() => {
 
     // Operands bypassed into EX on its first cycle (producer has not written back yet).
     const forwards: string[] = [];
-    if (stage === "EX" && status === "work" && run.step === 1 && cfg.forwardingEnabled) {
+    if (stage === firstExecuteStage.value && status === "work" && run.step === 1 && cfg.forwardingEnabled) {
       for (const dep of snapshot.value.dependencies) {
         if (dep.type !== "RAW" || dep.toId !== row.id) continue;
         const producer = rowsById.get(dep.fromId);
@@ -165,7 +184,7 @@ const occupancy = computed(() => {
       }
     }
 
-    byStage[stage].push({
+    (byStage[stage] ??= []).push({
       id: row.id,
       pc: row.pc,
       text: instructionText(row),
@@ -182,7 +201,7 @@ const occupancy = computed(() => {
 /** An empty stage behind a stalled/flushed one is a bubble, not just idle. */
 function isBubble(stageIndex: number): boolean {
   for (let i = 0; i < stageIndex; i += 1) {
-    if (occupancy.value[STAGES[i]!.name].some(o => o.status !== "work")) return true;
+    if ((occupancy.value[stages.value[i]!.name] ?? []).some(o => o.status !== "work")) return true;
   }
   return false;
 }
@@ -231,9 +250,12 @@ function isBubble(stageIndex: number): boolean {
       </div>
 
       <!-- The five stages, separated by pipeline registers -->
-      <div class="stages-flow">
-        <template v-for="(stage, sIdx) in STAGES" :key="stage.name">
-          <div class="stage-box" :class="[stage.cls, { idle: occupancy[stage.name].length === 0 }]">
+      <div class="stages-flow" :class="{ compact }">
+        <template v-for="(stage, sIdx) in stages" :key="stage.name">
+          <div
+            class="stage-box"
+            :class="[stage.cls, { idle: (occupancy[stage.name] ?? []).length === 0 }]"
+          >
             <div class="stage-head" :title="stage.title">
               <span class="stage-name">{{ stage.name }}</span>
               <span class="stage-title">{{ stage.title }}</span>
@@ -241,7 +263,7 @@ function isBubble(stageIndex: number): boolean {
 
             <div class="stage-body">
               <div
-                v-for="occ in occupancy[stage.name]"
+                v-for="occ in occupancy[stage.name] ?? []"
                 :key="occ.id"
                 class="occupant"
                 :class="`is-${occ.status}`"
@@ -267,15 +289,19 @@ function isBubble(stageIndex: number): boolean {
                 </div>
               </div>
 
-              <div v-if="occupancy[stage.name].length === 0" class="occ-empty">
+              <div v-if="(occupancy[stage.name] ?? []).length === 0" class="occ-empty">
                 {{ isBubble(sIdx) ? "bubble" : "—" }}
               </div>
             </div>
           </div>
 
-          <div v-if="sIdx < STAGES.length - 1" class="latch" aria-hidden="true">
+          <div
+            v-if="sIdx < stages.length - 1"
+            class="latch"
+            :title="`Pipeline register ${stage.name} → ${stages[sIdx + 1]!.name}`"
+            aria-hidden="true"
+          >
             <span class="latch-bar" />
-            <span class="latch-label">{{ stage.name }}/{{ STAGES[sIdx + 1]!.name }}</span>
           </div>
         </template>
       </div>
@@ -563,9 +589,24 @@ function isBubble(stageIndex: number): boolean {
   color: var(--bs-secondary-color);
 }
 
+/* Deep pipelines: narrower boxes, no long titles */
+.stages-flow.compact {
+  .stage-box {
+    min-width: 92px;
+  }
+
+  .stage-title {
+    display: none;
+  }
+
+  .latch {
+    flex-basis: 12px;
+  }
+}
+
 /* Pipeline registers between stages */
 .latch {
-  flex: 0 0 26px;
+  flex: 0 0 18px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -582,11 +623,4 @@ function isBubble(stageIndex: number): boolean {
   border: 1px solid var(--bs-border-color);
 }
 
-.latch-label {
-  font-size: 0.52rem;
-  font-weight: 700;
-  color: var(--bs-secondary-color);
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-}
 </style>
