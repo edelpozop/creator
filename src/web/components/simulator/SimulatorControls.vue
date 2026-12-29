@@ -53,7 +53,7 @@ import {
   syncPhaseSteppingToCurrent,
   startCycleStepping,
   advanceCycleStepping,
-  getPipelineSnapshot,
+  getPipelineProgress,
 } from "@/core/executor/pipeline.mts";
 
 const props = defineProps({
@@ -416,10 +416,10 @@ function execute_cycle_step() {
     return;
   }
 
-  let snapshot = getPipelineSnapshot();
+  let snapshot = getPipelineProgress();
   if (!snapshot.phaseSteppingActive) {
     startCycleStepping();
-    snapshot = getPipelineSnapshot();
+    snapshot = getPipelineProgress();
   }
 
   const targetCycle = (snapshot.revealCycleLimit ?? 0) + 1;
@@ -455,7 +455,7 @@ function execute_cycle_step() {
       return;
     }
 
-    snapshot = getPipelineSnapshot();
+    snapshot = getPipelineProgress();
     guard += 1;
   }
 

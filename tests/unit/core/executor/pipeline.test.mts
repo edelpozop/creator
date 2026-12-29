@@ -6,6 +6,7 @@ import { logger } from "../../../../src/core/utils/creator_logger.mjs";
 import {
     getDefaultPipelineConfig,
     getPipelinePenalties,
+    expandTimeline,
     getPipelineSnapshot,
     PIPELINE_PRESETS,
     recordPipelineInstruction,
@@ -52,7 +53,7 @@ function simulate(program: Entry[], cfg: Partial<PipelineConfig> = {}) {
         committed: snapshot.rows.filter(r => !r.flushed),
         flushed: snapshot.rows.filter(r => r.flushed),
         line: (id: number) =>
-            snapshot.rows.find(r => r.id === id)!.timeline.map(t => t || ".").join(" "),
+            expandTimeline(snapshot.rows.find(r => r.id === id)!).map(t => t || ".").join(" "),
     };
 }
 

@@ -4,7 +4,7 @@ import { defineComponent, type PropType } from "vue";
 import type { StackFrame } from "@/core/memory/StackTracker.mjs";
 import { architecture } from "@/core/core.mjs";
 import { getPipelineSnapshot, setPipelineConfig } from "@/core/executor/pipeline.mts";
-import { coreEvents, CoreEventTypes } from "@/core/events.mts";
+import { onSimulatorChange } from "./simulator/pipelineCycle";
 
 import TableExecution from "./simulator/TableExecution.vue";
 import PipelineConfig from "./simulator/PipelineConfig.vue";
@@ -44,6 +44,7 @@ export default defineComponent({
       // Controls user/loaded text source for both Instructions and Pipeline panes.
       instructionDisplayMode: "user",
       pipelineEvents: [] as string[],
+      unsubscribeEvents: null as (() => void) | null,
     };
   },
   created() {
@@ -52,11 +53,12 @@ export default defineComponent({
     setPipelineConfig({ enabled: true });
   },
   mounted() {
-    coreEvents.on(CoreEventTypes.STATS_UPDATED, this.refreshEvents);
+    // At most once per frame: Run executes many instructions in a row.
+    this.unsubscribeEvents = onSimulatorChange(this.refreshEvents);
     this.refreshEvents();
   },
   beforeUnmount() {
-    coreEvents.off(CoreEventTypes.STATS_UPDATED, this.refreshEvents);
+    this.unsubscribeEvents?.();
     setPipelineConfig({ enabled: false });
   },
   methods: {

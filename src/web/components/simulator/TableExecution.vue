@@ -20,7 +20,8 @@ along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 import { coreEvents } from "@/core/events.mts";
 import { loadedCreatino } from "@/core/core.mjs";
 import { creator_ga } from "@/core/utils/creator_ga.mjs";
-import { getPipelineSnapshot, stageRoles } from "@/core/executor/pipeline.mts";
+import { getPipelineSnapshot, rowsAtCycle, stageRoles, tokenAt } from "@/core/executor/pipeline.mts";
+import { onSimulatorChange } from "@/web/components/simulator/pipelineCycle";
 import CacheInfo from "@/web/components/architecture/cache_memory/CacheInfo.vue";
 // document.app.$data.architecture.name = "RISCV Sail 32/64"
 
@@ -210,7 +211,10 @@ export default {
     },
     refreshPipelineColors() {
       if (!this.showPipelineStageColors) {
-        this.pipelineStageByAddress = {};
+        if (Object.keys(this.pipelineStageByAddress).length > 0) {
+          this.pipelineStageByAddress = {};
+          this.tableRenderKey++;
+        }
         return;
       }
 
@@ -222,28 +226,32 @@ export default {
           : snapshot.counters.totalCycles;
       this.pipelineActiveCycle = visibleCycle;
 
-      const stagePriority = {
-        "": 0,
-        IF: 1,
-        ID: 2,
-        EX: 3,
-        MEM: 4,
-        WB: 5,
-        STALL: 6,
-        FLUSH: 7,
+      // When several rows share a PC (loops, wrong path), the furthest stage wins.
+      const priority = token => {
+        if (token === "STALL") return 6;
+        if (token === "FLUSH") return 7;
+        const role = stageRoles(token)[0];
+        return role ? ["IF", "ID", "EX", "MEM", "WB"].indexOf(role) + 1 : 0;
       };
 
       const stageByAddress = {};
-
-      for (const row of snapshot.rows) {
+      // Only the instructions in flight in that cycle, not the whole execution.
+      for (const row of rowsAtCycle(snapshot.rows, visibleCycle)) {
         const key = this.normalizeAddress(row.pc);
-        const token = row.timeline[visibleCycle - 1] || "";
-
+        const token = tokenAt(row, visibleCycle);
         const current = stageByAddress[key] || "";
-        if ((stagePriority[token] || 0) >= (stagePriority[current] || 0)) {
+        if (priority(token) >= priority(current)) {
           stageByAddress[key] = token;
         }
       }
+
+      // Re-rendering the table is costly: only when a colour really changes.
+      const previous = this.pipelineStageByAddress;
+      const keys = Object.keys(stageByAddress);
+      const changed =
+        keys.length !== Object.keys(previous).length ||
+        keys.some(key => previous[key] !== stageByAddress[key]);
+      if (!changed) return;
 
       this.pipelineStageByAddress = stageByAddress;
       this.tableRenderKey++;
@@ -254,12 +262,13 @@ export default {
   },
   mounted(){
     coreEvents.on("sail-instruction-update", this.refreshTable);
-    coreEvents.on("stats-updated", this.refreshPipelineColors);
+    // At most once per frame: Run executes many instructions in a row.
+    this.unsubscribePipeline = onSimulatorChange(this.refreshPipelineColors);
     this.refreshPipelineColors();
   },
   beforeUnmount(){
     coreEvents.off("sail-instruction-update", this.refreshTable);
-    coreEvents.off("stats-updated", this.refreshPipelineColors);
+    this.unsubscribePipeline?.();
   }
 };
 </script>

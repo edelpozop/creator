@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import {
   getPipelineSnapshot,
+  rowEnd,
+  rowsAtCycle,
   stageRoles,
+  tokenAt,
   type DependencyType,
   type LogicalStage,
   type PipelineDependency,
+  type PipelineRow,
 } from "@/core/executor/pipeline.mts";
-import { coreEvents, CoreEventTypes } from "@/core/events.mts";
-import { displayedCycle, pinCycle, pinnedCycle } from "./pipelineCycle";
+import { displayedCycle, onSimulatorChange, pinCycle, pinnedCycle } from "./pipelineCycle";
 
 const props = defineProps({
   instructions: {
@@ -21,7 +24,8 @@ const props = defineProps({
   },
 });
 
-const snapshot = ref(getPipelineSnapshot());
+// Snapshots are immutable: a shallow ref avoids making thousands of rows reactive.
+const snapshot = shallowRef(getPipelineSnapshot());
 const timelineContainer = ref<HTMLElement | null>(null);
 const isWindowExpanded = ref(false);
 
@@ -29,33 +33,37 @@ defineExpose({
   snapshot,
 });
 
+/** Cycle being executed (or revealed while stepping cycle by cycle). */
+const currentCycle = computed(() =>
+  snapshot.value.phaseSteppingActive && snapshot.value.revealCycleLimit !== null
+    ? snapshot.value.revealCycleLimit
+    : snapshot.value.counters.totalCycles,
+);
+
 function refresh() {
   snapshot.value = getPipelineSnapshot();
 
   // While the user inspects a past cycle, do not pull the view to the newest one.
   // Same while an instruction is selected: the view stays centred on it.
-  if (timelineContainer.value && pinnedCycle.value === null && selectedRowId.value === null) {
-    // Keep focus on newest activity while execution advances.
-    timelineContainer.value.scrollLeft = timelineContainer.value.scrollWidth;
-
-    const currentCycle =
-      snapshot.value.phaseSteppingActive && snapshot.value.revealCycleLimit !== null
-        ? snapshot.value.revealCycleLimit
-        : snapshot.value.counters.totalCycles;
-
-    const activeRows = Array.from(
-      timelineContainer.value.querySelectorAll("tr[data-active='true']"),
-    ) as HTMLElement[];
-
-    if (activeRows.length > 0 && currentCycle > 0) {
-      const target = activeRows[activeRows.length - 1]!;
-      const top =
-        target.offsetTop -
-        timelineContainer.value.clientHeight / 2 +
-        target.offsetHeight / 2;
-      timelineContainer.value.scrollTop = Math.max(0, top);
-    }
+  if (pinnedCycle.value === null && selectedRowId.value === null) {
+    // After the DOM grows to the new size, follow the newest activity.
+    nextTick(followNewest);
   }
+}
+
+function followNewest() {
+  const container = timelineContainer.value;
+  if (!container) return;
+  container.scrollLeft = container.scrollWidth;
+
+  const cycle = currentCycle.value;
+  if (cycle <= 0) return;
+  const busy = busyRowIndexes(cycle);
+  if (busy.length > 0) {
+    const last = busy[busy.length - 1]!;
+    container.scrollTop = Math.max(0, centeredTop(container, rowTop(last), rowTop(last) + metrics.value.rowH));
+  }
+  syncViewport();
 }
 
 /** Cycle shown by the stage view; its column is highlighted here. */
@@ -66,46 +74,168 @@ function selectCycle(cycle: number) {
   pinCycle(pinnedCycle.value === cycle ? null : cycle);
 }
 
-/* The sticky instruction column and header row cover part of the scroll area: centre
- * within what is left visible. */
-function stickyWidth(container: HTMLElement): number {
-  return (container.querySelector("thead .sticky-col") as HTMLElement | null)?.offsetWidth ?? 0;
+/* ------------------------------------------------------------------------- */
+/* Virtual table: only the rows and cycles in view are rendered               */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Every cell has the same size, so where a row or a cycle is follows from its index:
+ * long executions (thousands of rows × cycles) render just what fits on screen, and
+ * arrows and centring are computed without looking for cells in the DOM.
+ */
+const ROW_OVERSCAN = 6;
+/** Rows below the rendered ones whose arrows may still start in them. */
+const ARROW_REACH = 128;
+const COL_OVERSCAN = 4;
+
+/** Measured sizes (px); the defaults are only used until the first render. */
+const metrics = ref({ rowH: 29, colW: 41, headerH: 25, stickyW: 281 });
+
+/** Cell width for the longest stage name of the design. */
+const cycleWidth = computed(() => {
+  const longest = Math.max(5, ...snapshot.value.stages.map(stage => stage.name.length));
+  return Math.max(34, Math.ceil(10 + longest * 6.6));
+});
+
+const viewport = ref({ top: 0, left: 0, width: 0, height: 0 });
+let viewportFrame: number | null = null;
+
+function syncViewport() {
+  const container = timelineContainer.value;
+  if (!container) return;
+  const next = {
+    top: container.scrollTop,
+    left: container.scrollLeft,
+    width: container.clientWidth,
+    height: container.clientHeight,
+  };
+  const cur = viewport.value;
+  if (cur.top !== next.top || cur.left !== next.left || cur.width !== next.width || cur.height !== next.height) {
+    viewport.value = next;
+  }
 }
 
-function headerHeight(container: HTMLElement): number {
-  return (container.querySelector("thead") as HTMLElement | null)?.offsetHeight ?? 0;
+function onScroll() {
+  if (viewportFrame !== null) return;
+  viewportFrame = requestAnimationFrame(() => {
+    viewportFrame = null;
+    syncViewport();
+  });
 }
+
+/** Reads the real cell sizes from the rendered table (fonts and zoom vary). */
+function measure() {
+  const container = timelineContainer.value;
+  const table = container?.querySelector("table.timeline-table");
+  if (!table) return;
+  const head = table.querySelector("thead") as HTMLElement | null;
+  const corner = table.querySelector("thead .corner-head") as HTMLElement | null;
+  const heads = table.querySelectorAll("thead th.cycle-head");
+  const bodyRows = table.querySelectorAll("tbody tr");
+  const next = { ...metrics.value };
+  if (head) next.headerH = head.offsetHeight;
+  if (corner) next.stickyW = corner.offsetWidth;
+  if (heads.length >= 2) {
+    next.colW = (heads[1] as HTMLElement).offsetLeft - (heads[0] as HTMLElement).offsetLeft;
+  } else if (heads.length === 1) {
+    next.colW = (heads[0] as HTMLElement).offsetWidth;
+  }
+  if (bodyRows.length >= 2) {
+    next.rowH = (bodyRows[1] as HTMLElement).offsetTop - (bodyRows[0] as HTMLElement).offsetTop;
+  } else if (bodyRows.length === 1) {
+    next.rowH = (bodyRows[0] as HTMLElement).offsetHeight;
+  }
+  const cur = metrics.value;
+  if (
+    next.rowH > 0 && next.colW > 0 &&
+    (cur.rowH !== next.rowH || cur.colW !== next.colW || cur.headerH !== next.headerH || cur.stickyW !== next.stickyW)
+  ) {
+    metrics.value = next;
+  }
+}
+
+const totalCycles = computed(() => snapshot.value.counters.totalCycles);
+
+/** Window of rows [r0, r1) and cycles [c0, c1] to render. */
+const renderWindow = computed(() => {
+  const { rowH, colW, headerH, stickyW } = metrics.value;
+  const { top, left, width, height } = viewport.value;
+  const rowCount = joined.value.rows.length;
+  const cycles = totalCycles.value;
+  const r0 = Math.max(0, Math.floor((top - headerH) / rowH) - ROW_OVERSCAN);
+  const r1 = Math.min(rowCount, Math.ceil((top + height) / rowH) + ROW_OVERSCAN);
+  const c0 = Math.max(1, Math.floor(left / colW) + 1 - COL_OVERSCAN);
+  const c1 = Math.min(cycles, Math.ceil((left + Math.max(width - stickyW, 0)) / colW) + 1 + COL_OVERSCAN);
+  return { r0, r1: Math.max(r0, r1), c0, c1: Math.max(c0 - 1, c1) };
+});
+
+const renderedRows = computed(() =>
+  joined.value.rows.slice(renderWindow.value.r0, renderWindow.value.r1),
+);
+
+const timelineHeaders = computed(() => {
+  const { c0, c1 } = renderWindow.value;
+  return Array.from({ length: Math.max(0, c1 - c0 + 1) }, (_, i) => c0 + i);
+});
+
+/** Size of the whole (virtual) table, and where the rendered part of it sits. */
+const fullSize = computed(() => ({
+  width: metrics.value.stickyW + totalCycles.value * metrics.value.colW,
+  height: metrics.value.headerH + joined.value.rows.length * metrics.value.rowH,
+}));
+const windowOffset = computed(() => ({
+  left: (renderWindow.value.c0 - 1) * metrics.value.colW,
+  top: renderWindow.value.r0 * metrics.value.rowH,
+}));
+
+/** Size of the rendered part (arrows to rows out of it overflow, still visible). */
+const overlaySize = computed(() => ({
+  width: metrics.value.stickyW + timelineHeaders.value.length * metrics.value.colW,
+  height: metrics.value.headerH + renderedRows.value.length * metrics.value.rowH,
+}));
+
+/** Table coordinates of a row (by index) and a cycle. */
+const rowTop = (index: number) => metrics.value.headerH + index * metrics.value.rowH;
+const cycleLeft = (cycle: number) => metrics.value.stickyW + (cycle - 1) * metrics.value.colW;
+
+
+/** Indexes of the shown rows that are busy in `cycle`. */
+function busyRowIndexes(cycle: number): number[] {
+  return rowsAtCycle(snapshot.value.rows, cycle)
+    .filter(row => visibleToken(row, cycle) !== "")
+    .map(row => joined.value.indexById.get(row.id))
+    .filter((index): index is number => index !== undefined);
+}
+
+/* The sticky instruction column and header row cover part of the scroll area: centre
+ * within what is left visible. */
 
 /** scrollLeft that puts the horizontal span [x1, x2] (table coordinates) in the middle. */
 function centeredLeft(container: HTMLElement, x1: number, x2: number): number {
-  const sticky = stickyWidth(container);
+  const sticky = metrics.value.stickyW;
   return (x1 + x2) / 2 - sticky - (container.clientWidth - sticky) / 2;
 }
 
 /** scrollTop that puts the vertical span [y1, y2] (table coordinates) in the middle. */
 function centeredTop(container: HTMLElement, y1: number, y2: number): number {
-  const header = headerHeight(container);
+  const header = metrics.value.headerH;
   return (y1 + y2) / 2 - header - (container.clientHeight - header) / 2;
 }
 
 /** Centres the cycle's column and the rows of the instructions busy in that cycle. */
 function centerOnCycle(cycle: number) {
   const container = timelineContainer.value;
-  const th = container?.querySelector(`th[data-cycle="${cycle}"]`) as HTMLElement | null;
-  if (!container || !th) return;
+  if (!container || cycle < 1 || cycle > totalCycles.value) return;
 
-  const busyRows = timelineRows.value
-    .filter(row => visibleToken(row.timeline[cycle - 1] || "", cycle, row.id) !== "")
-    .map(row => container.querySelector(`tr[data-row-id="${row.id}"]`) as HTMLElement | null)
-    .filter((tr): tr is HTMLElement => tr !== null);
-
+  const busy = busyRowIndexes(cycle);
   let top = container.scrollTop;
-  if (busyRows.length > 0) {
-    const first = busyRows[0]!;
-    const last = busyRows[busyRows.length - 1]!;
-    top = centeredTop(container, first.offsetTop, last.offsetTop + last.offsetHeight);
+  if (busy.length > 0) {
+    const first = Math.min(...busy);
+    const last = Math.max(...busy);
+    top = centeredTop(container, rowTop(first), rowTop(last) + metrics.value.rowH);
   }
-  const left = centeredLeft(container, th.offsetLeft, th.offsetLeft + th.offsetWidth);
+  const x = cycleLeft(cycle);
+  const left = centeredLeft(container, x, x + metrics.value.colW);
   container.scrollTo({ left: Math.max(0, left), top: Math.max(0, top), behavior: "smooth" });
 }
 
@@ -127,22 +257,15 @@ function selectRow(rowId: number) {
 /** Scrolls so the instruction's row and the span of its stages sit in the middle. */
 function centerOnRow(rowId: number) {
   const container = timelineContainer.value;
-  const row = timelineRows.value.find(r => r.id === rowId);
-  const tr = container?.querySelector(`tr[data-row-id="${rowId}"]`) as HTMLElement | null;
-  if (!container || !row || !tr) return;
+  const index = joined.value.indexById.get(rowId);
+  if (!container || index === undefined) return;
+  const row = joined.value.rows[index]!;
 
-  const used = row.timeline
-    .map((token: string, idx: number) => (token ? idx + 1 : 0))
-    .filter((cycle: number) => cycle > 0);
-  const first = container.querySelector(`td[data-cell="${rowId}:${used[0]}"]`) as HTMLElement | null;
-  const last = container.querySelector(
-    `td[data-cell="${rowId}:${used[used.length - 1]}"]`,
-  ) as HTMLElement | null;
   let left = container.scrollLeft;
-  if (first && last) {
-    left = centeredLeft(container, first.offsetLeft, last.offsetLeft + last.offsetWidth);
+  if (row.tokens.length > 0) {
+    left = centeredLeft(container, cycleLeft(row.start), cycleLeft(rowEnd(row)) + metrics.value.colW);
   }
-  const top = centeredTop(container, tr.offsetTop, tr.offsetTop + tr.offsetHeight);
+  const top = centeredTop(container, rowTop(index), rowTop(index) + metrics.value.rowH);
   container.scrollTo({ left: Math.max(0, left), top: Math.max(0, top), behavior: "smooth" });
 }
 
@@ -198,8 +321,6 @@ watch(arrowPrefs, prefs => localStorage.setItem(ARROW_PREFS_KEY, JSON.stringify(
 // Unique per instance: the expanded window and other views must not share marker ids.
 const markerPrefix = `dep-arrow-${Math.random().toString(36).slice(2, 9)}`;
 
-const tableWrap = ref<HTMLElement | null>(null);
-const overlaySize = ref({ width: 0, height: 0 });
 const hoveredRowId = ref<number | null>(null);
 /** Instruction clicked in the timeline: kept highlighted and centred. */
 const selectedRowId = ref<number | null>(null);
@@ -222,7 +343,6 @@ type Arrow = ArrowGeometry & {
   midX: number;
   midY: number;
 };
-const arrowGeometry = ref<ArrowGeometry[]>([]);
 
 /** How far the user dragged the middle of each arrow, in pixels. */
 const arcOffsets = ref<Record<string, { dx: number; dy: number }>>({});
@@ -235,26 +355,12 @@ const dragging = ref<{
 } | null>(null);
 const hasArcOffsets = computed(() => Object.keys(arcOffsets.value).length > 0);
 
-/** Dependencies whose two instructions are currently drawn in the table. */
-const visibleDependencies = computed(() => {
-  const ids = new Set(timelineRows.value.map(row => row.id));
-  return (snapshot.value.dependencies || []).filter(
-    dep => ids.has(dep.fromId) && ids.has(dep.toId),
-  );
-});
-
-const dependencyCounts = computed(() => {
-  const counts: Record<DependencyType, number> = { RAW: 0, WAR: 0, WAW: 0 };
-  for (const dep of visibleDependencies.value) counts[dep.type] += 1;
-  return counts;
-});
-
 /** Instructions linked to the hovered row, to highlight them. */
 const relatedRowIds = computed(() => {
   const related = new Set<number>();
   const hovered = focusRowId.value;
   if (hovered === null) return related;
-  for (const dep of visibleDependencies.value) {
+  for (const dep of joined.value.deps) {
     if (!arrowPrefs.value.show[dep.type]) continue;
     if (dep.fromId === hovered) related.add(dep.toId);
     if (dep.toId === hovered) related.add(dep.fromId);
@@ -264,14 +370,14 @@ const relatedRowIds = computed(() => {
 
 /* Cycles where the instruction performs a function, whatever the stage is called
  * ("EX", "EX2", "EX/MEM"...). -1 when it never does. */
-function firstCycleOf(timeline: string[], role: LogicalStage): number {
-  const idx = timeline.findIndex(token => stageRoles(token).includes(role));
-  return idx < 0 ? -1 : idx + 1;
+function firstCycleOf(row: PipelineRow, role: LogicalStage): number {
+  const idx = row.tokens.findIndex(token => stageRoles(token).includes(role));
+  return idx < 0 ? -1 : row.start + idx;
 }
 
-function lastCycleOf(timeline: string[], role: LogicalStage): number {
-  const idx = timeline.findLastIndex(token => stageRoles(token).includes(role));
-  return idx < 0 ? -1 : idx + 1;
+function lastCycleOf(row: PipelineRow, role: LogicalStage): number {
+  const idx = row.tokens.findLastIndex(token => stageRoles(token).includes(role));
+  return idx < 0 ? -1 : row.start + idx;
 }
 
 /**
@@ -281,80 +387,78 @@ function lastCycleOf(timeline: string[], role: LogicalStage): number {
  *  - WAR: reader's operand read (EX) → writer's WB.
  *  - WAW: first writer's WB → second writer's WB.
  */
-function arrowCycles(dep: PipelineDependency, rowsById: Map<number, any>) {
-  const from = rowsById.get(dep.fromId);
-  const to = rowsById.get(dep.toId);
-  if (!from || !to) return null;
+function arrowCycles(dep: PipelineDependency, from: PipelineRow, to: PipelineRow) {
   const cfg = snapshot.value.config;
 
   let fromCycle: number;
   let toCycle: number;
   if (dep.type === "RAW") {
     fromCycle = cfg.forwardingEnabled
-      ? lastCycleOf(from.timeline, from.kind === "LOAD" ? "MEM" : "EX")
-      : lastCycleOf(from.timeline, "WB");
+      ? lastCycleOf(from, from.kind === "LOAD" ? "MEM" : "EX")
+      : lastCycleOf(from, "WB");
     const needsInId = to.kind === "BRANCH" && cfg.branchResolveStage !== "EX";
-    toCycle = firstCycleOf(to.timeline, needsInId ? "ID" : "EX");
+    toCycle = firstCycleOf(to, needsInId ? "ID" : "EX");
   } else if (dep.type === "WAR") {
-    fromCycle = firstCycleOf(from.timeline, "EX");
-    toCycle = firstCycleOf(to.timeline, "WB");
+    fromCycle = firstCycleOf(from, "EX");
+    toCycle = firstCycleOf(to, "WB");
   } else {
-    fromCycle = firstCycleOf(from.timeline, "WB");
-    toCycle = firstCycleOf(to.timeline, "WB");
+    fromCycle = firstCycleOf(from, "WB");
+    toCycle = firstCycleOf(to, "WB");
   }
   if (fromCycle < 0 || toCycle < 0) return null;
   return { fromCycle, toCycle };
 }
 
-function computeArrows() {
-  const wrap = tableWrap.value;
-  const table = wrap?.querySelector("table");
-  if (!wrap || !table || !snapshot.value.enabled) {
-    arrowGeometry.value = [];
-    return;
-  }
-  overlaySize.value = { width: table.offsetWidth, height: table.offsetHeight };
-  const origin = table.getBoundingClientRect();
-
-  const rowsById = new Map(timelineRows.value.map(row => [row.id, row]));
+/**
+ * Arrow ends, in coordinates of the rendered part of the table (the overlay sits on
+ * it). Only arrows touching a rendered row are built: the rest are off screen.
+ */
+const arrowGeometry = computed<ArrowGeometry[]>(() => {
+  if (!snapshot.value.enabled) return [];
+  const { rowH, colW } = metrics.value;
+  const { r0, r1 } = renderWindow.value;
+  const offset = windowOffset.value;
+  const { rows, indexById, deps } = joined.value;
   const limit =
     snapshot.value.phaseSteppingActive && snapshot.value.revealCycleLimit !== null
       ? snapshot.value.revealCycleLimit
       : Infinity;
 
-  const cellBox = (id: number, cycle: number) => {
-    const cell = wrap.querySelector(`td[data-cell="${id}:${cycle}"]`);
-    if (!cell) return null;
-    const rect = cell.getBoundingClientRect();
-    return {
-      left: rect.left - origin.left,
-      right: rect.right - origin.left,
-      cy: rect.top - origin.top + rect.height / 2,
-    };
-  };
+  // Dependencies are in program order, so their consumer rows only go down: a binary
+  // search finds the first one ending in the rendered rows. A producer is still in
+  // flight when its consumer is decoded, so it is at most a few rows above it.
+  const toIndexOf = (i: number) => indexById.get(deps[i]!.toId)!;
+  let lo = 0;
+  let hi = deps.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (toIndexOf(mid) < r0) lo = mid + 1;
+    else hi = mid;
+  }
 
   const result: ArrowGeometry[] = [];
-  for (const dep of visibleDependencies.value) {
+  for (let i = lo; i < deps.length && toIndexOf(i) < r1 + ARROW_REACH; i += 1) {
+    const dep = deps[i]!;
     if (!arrowPrefs.value.show[dep.type]) continue;
-    const cycles = arrowCycles(dep, rowsById);
+    const fromIndex = indexById.get(dep.fromId)!;
+    const toIndex = toIndexOf(i);
+    if (Math.max(fromIndex, toIndex) < r0 || Math.min(fromIndex, toIndex) >= r1) continue;
+    const cycles = arrowCycles(dep, rows[fromIndex]!, rows[toIndex]!);
     // While stepping cycle by cycle, only draw arrows whose end is already revealed.
     if (!cycles || Math.max(cycles.fromCycle, cycles.toCycle) > limit) continue;
-    const a = cellBox(dep.fromId, cycles.fromCycle);
-    const b = cellBox(dep.toId, cycles.toCycle);
-    if (!a || !b) continue;
 
     result.push({
       key: `${dep.type}-${dep.fromId}-${dep.toId}-${dep.register}`,
       dep,
-      x1: a.right - 4,
-      y1: a.cy,
-      x2: b.left + 4,
-      y2: b.cy,
+      x1: cycleLeft(cycles.fromCycle) + colW - 4 - offset.left,
+      y1: rowTop(fromIndex) + rowH / 2 - offset.top,
+      x2: cycleLeft(cycles.toCycle) + 4 - offset.left,
+      y2: rowTop(toIndex) + rowH / 2 - offset.top,
       title: `${dep.type} I${dep.fromId} → I${dep.toId} on ${dep.register} (drag to move, double-click to reset)`,
     });
   }
-  arrowGeometry.value = result;
-}
+  return result;
+});
 
 /**
  * Builds each path from its measured ends plus the user's drag offset. The offset
@@ -442,101 +546,179 @@ function arrowClass(arrow: Arrow) {
   };
 }
 
-function scheduleArrows() {
-  nextTick(computeArrows);
-}
-
+let unsubscribe: (() => void) | null = null;
 let resizeObserver: ResizeObserver | null = null;
-watch(tableWrap, el => {
+
+// The scroll box appears/disappears with the rows (v-if): observe whichever exists.
+watch(timelineContainer, el => {
   resizeObserver?.disconnect();
-  const table = el?.querySelector("table");
-  if (table) {
-    resizeObserver = new ResizeObserver(scheduleArrows);
-    resizeObserver.observe(table);
+  if (el) {
+    resizeObserver = new ResizeObserver(() => {
+      syncViewport();
+      measure();
+    });
+    resizeObserver.observe(el);
+    nextTick(() => {
+      syncViewport();
+      measure();
+    });
   }
-  scheduleArrows();
 });
 
 onMounted(() => {
-  coreEvents.on(CoreEventTypes.STATS_UPDATED, refresh);
-  // Ensure first render starts from cycle 1 by default.
+  // At most once per frame: Run executes many instructions in a row.
+  unsubscribe = onSimulatorChange(refresh);
   refresh();
 });
 
 onBeforeUnmount(() => {
-  coreEvents.off(CoreEventTypes.STATS_UPDATED, refresh);
+  unsubscribe?.();
   resizeObserver?.disconnect();
+  if (viewportFrame !== null) cancelAnimationFrame(viewportFrame);
 });
 
-const maxTimelineCycles = computed(() => {
-  let max = 0;
-  for (const row of snapshot.value.rows) {
-    max = Math.max(max, row.timeline.length);
-  }
-  return max;
-});
+type TimelineRow = PipelineRow & { asm: string };
 
-const timelineHeaders = computed(() => {
-  const max = maxTimelineCycles.value;
-  if (max <= 0) return [];
-  return Array.from({ length: max }, (_, i) => i + 1);
-});
+/*
+ * Rows joined with the instruction text by PC. Rows never change once simulated, so
+ * the joined row is cached per row and only rebuilt when the instructions or the
+ * display mode change: each refresh only joins the new rows.
+ */
+let joinCache = new WeakMap<PipelineRow, TimelineRow | null>();
+let joinCacheInputs: { map: Map<string, any>; mode: string } | null = null;
 
-const timelineRows = computed(() => {
-  const addressMap = new Map<string, any>();
+const addressMap = computed(() => {
+  const map = new Map<string, any>();
   for (const ins of props.instructions as any[]) {
     const key = String(ins.Address || "").trim().toLowerCase();
-    if (!addressMap.has(key) || ins.visible === true) {
-      addressMap.set(key, ins);
+    if (!map.has(key) || ins.visible === true) {
+      map.set(key, ins);
     }
   }
-
-  const rows = snapshot.value.rows || [];
-  // Join simulated pipeline rows with current instruction metadata by PC.
-  const userRows = rows
-    .map(row => {
-      const key = String(row.pc || "").trim().toLowerCase();
-      const mapped = addressMap.get(key);
-      if (row.flushed) {
-        // Wrong-path instructions are always shown, even without a visible source line.
-        const text = mapped
-          ? (props.instructionDisplayMode === "loaded"
-            ? (mapped.loaded || mapped.user)
-            : (mapped.user || mapped.loaded))
-          : "";
-        return { ...row, asm: text || "(wrong path)" };
-      }
-      if (!mapped || mapped.visible !== true) return null;
-
-      const asmText = props.instructionDisplayMode === "loaded"
-        ? (mapped.loaded || mapped.user || row.asm)
-        : (mapped.user || mapped.loaded || row.asm);
-
-      return {
-        ...row,
-        asm: asmText,
-      };
-    })
-    .filter((row): row is NonNullable<typeof row> => row !== null);
-  return userRows;
+  return map;
 });
 
-watch([timelineRows, isWindowExpanded], ([rows]) => {
+function joinRow(row: PipelineRow): TimelineRow | null {
+  const mapped = addressMap.value.get(String(row.pc || "").trim().toLowerCase());
+  if (row.flushed) {
+    // Wrong-path instructions are always shown, even without a visible source line.
+    const text = mapped
+      ? (props.instructionDisplayMode === "loaded"
+        ? (mapped.loaded || mapped.user)
+        : (mapped.user || mapped.loaded))
+      : "";
+    return { ...row, asm: text || "(wrong path)" };
+  }
+  if (!mapped || mapped.visible !== true) return null;
+
+  const asmText = props.instructionDisplayMode === "loaded"
+    ? (mapped.loaded || mapped.user || row.asm)
+    : (mapped.user || mapped.loaded || row.asm);
+  return { ...row, asm: asmText };
+}
+
+type JoinedState = {
+  rows: TimelineRow[];
+  /** Index in `rows` of each row id. */
+  indexById: Map<number, number>;
+  /** Dependencies whose two instructions are shown, in program order. */
+  deps: PipelineDependency[];
+  counts: Record<DependencyType, number>;
+  /** Source rows/dependencies already processed. */
+  rowCount: number;
+  lastRow: PipelineRow | null;
+  depCount: number;
+};
+
+const emptyJoined = (): JoinedState => ({
+  rows: [],
+  indexById: new Map(),
+  deps: [],
+  counts: { RAW: 0, WAR: 0, WAW: 0 },
+  rowCount: 0,
+  lastRow: null,
+  depCount: 0,
+});
+let joinedState = emptyJoined();
+
+/*
+ * Shown rows, their indexes and the dependencies between them. Rows and dependencies
+ * are only ever appended (until a reset), so each refresh only processes the new
+ * ones instead of the whole execution. A new object is returned every time so that
+ * everything depending on it updates.
+ */
+const joined = computed(() => {
+  const source = snapshot.value.rows;
+  const deps = snapshot.value.dependencies;
+  const inputs = { map: addressMap.value, mode: props.instructionDisplayMode };
+  let state = joinedState;
+  const inputsChanged = joinCacheInputs?.map !== inputs.map || joinCacheInputs.mode !== inputs.mode;
+  const restarted =
+    source.length < state.rowCount ||
+    deps.length < state.depCount ||
+    (state.rowCount > 0 && source[state.rowCount - 1] !== state.lastRow);
+  if (inputsChanged) {
+    joinCache = new WeakMap();
+    joinCacheInputs = inputs;
+  }
+  if (inputsChanged || restarted) state = joinedState = emptyJoined();
+
+  for (let i = state.rowCount; i < source.length; i += 1) {
+    const row = source[i]!;
+    let shown = joinCache.get(row);
+    if (shown === undefined) {
+      shown = joinRow(row);
+      joinCache.set(row, shown);
+    }
+    if (shown) {
+      state.indexById.set(shown.id, state.rows.length);
+      state.rows.push(shown);
+    }
+  }
+  state.rowCount = source.length;
+  state.lastRow = source[source.length - 1] ?? null;
+
+  for (let i = state.depCount; i < deps.length; i += 1) {
+    const dep = deps[i]!;
+    if (state.indexById.has(dep.fromId) && state.indexById.has(dep.toId)) {
+      state.deps.push(dep);
+      state.counts[dep.type] += 1;
+    }
+  }
+  state.depCount = deps.length;
+
+  return { rows: state.rows, indexById: state.indexById, deps: state.deps, counts: { ...state.counts } };
+});
+
+watch(joined, ({ rows, indexById }) => {
   if (rows.length === 0) resetAllArcs();
-  if (selectedRowId.value !== null && !rows.some(row => row.id === selectedRowId.value)) {
+  if (selectedRowId.value !== null && !indexById.has(selectedRowId.value)) {
     selectedRowId.value = null;
   }
-  scheduleArrows();
 });
-watch(arrowPrefs, scheduleArrows, { deep: true });
 
-function visibleToken(token: string, cycle: number, _rowId: number): string {
+// The stage names (and so the cell width) or the window size changed: measure again.
+watch([cycleWidth, isWindowExpanded], () => {
+  nextTick(() => {
+    syncViewport();
+    measure();
+  });
+});
+// First rows rendered: real sizes are known now.
+watch(
+  () => joined.value.rows.length > 0 && totalCycles.value > 1,
+  ready => {
+    if (ready) nextTick(measure);
+  },
+);
+
+/** Token shown in a cycle: future cycles stay hidden while stepping cycle by cycle. */
+function visibleToken(row: PipelineRow, cycle: number): string {
   const limit = snapshot.value.revealCycleLimit;
-  // Hide future cycles while phase stepping to keep one-cycle-at-a-time reveal.
   if (snapshot.value.phaseSteppingActive && limit !== null && cycle > limit) {
     return "";
   }
-  return token;
+  return tokenAt(row, cycle);
 }
 
 function timelineCellClass(token: string) {
@@ -545,15 +727,6 @@ function timelineCellClass(token: string) {
   // Sub-stages and merged stages ("EX2", "EX/MEM") take the colour of their first function.
   const role = stageRoles(token)[0];
   return role ? `tl-${role.toLowerCase()}` : "";
-}
-
-function rowHasActiveToken(row: any): boolean {
-  const currentCycle =
-    snapshot.value.phaseSteppingActive && snapshot.value.revealCycleLimit !== null
-      ? snapshot.value.revealCycleLimit
-      : snapshot.value.counters.totalCycles;
-  if (currentCycle <= 0) return false;
-  return visibleToken(row.timeline[currentCycle - 1] || "", currentCycle, row.id) !== "";
 }
 </script>
 
@@ -583,7 +756,7 @@ function rowHasActiveToken(row: any): boolean {
               />
             </svg>
             {{ type }}
-            <span class="dep-count">{{ dependencyCounts[type] }}</span>
+            <span class="dep-count">{{ joined.counts[type] }}</span>
           </button>
           <span class="tools-sep" />
           <button
@@ -627,9 +800,20 @@ function rowHasActiveToken(row: any): boolean {
       </div>
     </div>
     <div v-if="!snapshot.enabled" class="timeline-empty">Enable Pipeline to see temporal table.</div>
-    <div v-else-if="timelineRows.length === 0" class="timeline-empty">No executed instructions yet.</div>
-    <div ref="timelineContainer" v-else class="timeline-container">
-      <div ref="tableWrap" class="table-wrap">
+    <div v-else-if="joined.rows.length === 0" class="timeline-empty">No executed instructions yet.</div>
+    <div
+      ref="timelineContainer"
+      v-else
+      class="timeline-container"
+      :style="{ '--cycle-w': `${cycleWidth}px` }"
+      @scroll.passive="onScroll"
+    >
+      <!-- Full size of the table; only the part in view is rendered, at its place. -->
+      <div class="table-sizer" :style="{ width: `${fullSize.width}px`, height: `${fullSize.height}px` }">
+      <div
+        class="table-wrap"
+        :style="{ left: `${windowOffset.left}px`, top: `${windowOffset.top}px` }"
+      >
       <table class="timeline-table">
         <thead>
           <tr>
@@ -649,9 +833,8 @@ function rowHasActiveToken(row: any): boolean {
         </thead>
         <tbody>
           <tr
-            v-for="row in timelineRows"
+            v-for="row in renderedRows"
             :key="row.id"
-            :data-active="rowHasActiveToken(row)"
             :data-row-id="row.id"
             :class="{
               'flushed-row': row.flushed,
@@ -667,30 +850,30 @@ function rowHasActiveToken(row: any): boolean {
               @click="selectRow(row.id)"
               :title="row.flushed ? `${row.pc} ${row.asm} (flushed: fetched on the wrong path)` : `${row.pc} ${row.asm}`"
             >
-              <span class="inst-id-box">{{ row.flushed ? "✕" : `I${row.id}` }}</span>
-              <span class="inst-text">{{ row.asm }}</span>
+              <div class="inst-inner">
+                <span class="inst-id-box">{{ row.flushed ? "✕" : `I${row.id}` }}</span>
+                <span class="inst-text">{{ row.asm }}</span>
+              </div>
             </td>
             <td
               v-for="cycle in timelineHeaders"
-              :key="`c-${row.id}-${cycle}`"
-              :data-cell="`${row.id}:${cycle}`"
+              :key="cycle"
               :class="[
-                timelineCellClass(visibleToken(row.timeline[cycle - 1] || '', cycle, row.id)),
+                timelineCellClass(visibleToken(row, cycle)),
                 { 'cycle-selected': cycle === shownCycle },
               ]"
             >
-              {{ visibleToken(row.timeline[cycle - 1] || '', cycle, row.id) }}
+              {{ visibleToken(row, cycle) }}
             </td>
           </tr>
         </tbody>
       </table>
 
-      <!-- Dependency arrows, positioned over the table cells -->
+      <!-- Dependency arrows, positioned over the rendered cells -->
       <svg
         class="dep-overlay"
         :width="overlaySize.width"
         :height="overlaySize.height"
-        :viewBox="`0 0 ${overlaySize.width} ${overlaySize.height}`"
         aria-hidden="true"
       >
         <defs>
@@ -748,6 +931,7 @@ function rowHasActiveToken(row: any): boolean {
           />
         </g>
       </svg>
+      </div>
       </div>
     </div>
   </div>
@@ -897,10 +1081,15 @@ function rowHasActiveToken(row: any): boolean {
   overflow-y: auto;
 }
 
-.table-wrap {
+.table-sizer {
   position: relative;
-  width: max-content;
   min-width: 100%;
+}
+
+/* Rendered part of the table, placed where it belongs in the full-size table. */
+.table-wrap {
+  position: absolute;
+  width: max-content;
 }
 
 .dep-overlay {
@@ -979,17 +1168,26 @@ function rowHasActiveToken(row: any): boolean {
 
 .timeline-table {
   border-collapse: collapse;
+  table-layout: fixed;
   width: max-content;
-  min-width: 100%;
   font-size: 0.74rem;
 
+  /* Every cycle cell has the same size: positions follow from row and cycle numbers. */
   th,
   td {
     border: 1px solid rgba(0, 0, 0, 0.1);
     padding: 2px 4px;
     text-align: center;
-    min-width: 34px;
+    width: var(--cycle-w, 41px);
+    min-width: var(--cycle-w, 41px);
+    max-width: var(--cycle-w, 41px);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: clip;
+  }
+
+  tbody tr {
+    height: 29px;
   }
 
   .sticky-col {
@@ -998,19 +1196,25 @@ function rowHasActiveToken(row: any): boolean {
     background: var(--bs-body-bg);
     z-index: 3;
     text-align: left;
+    width: 280px;
     min-width: 280px;
     max-width: 280px;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
+  /* A real table cell (a flex one would not stick to the left while scrolling). */
   .inst-cell {
     font-family: inherit;
     font-size: 0.96rem;
     font-weight: 500;
+  }
+
+  .inst-inner {
     display: flex;
     align-items: center;
     gap: 0.45rem;
+    min-width: 0;
   }
 
   .inst-id-box {

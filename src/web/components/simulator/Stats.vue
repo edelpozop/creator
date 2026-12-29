@@ -20,8 +20,13 @@ along with CREATOR.  If not, see <http://www.gnu.org/licenses/>.
 import { defineComponent, type PropType } from "vue";
 import { stats, type Stat } from "@/core/executor/stats.mts";
 import { status } from "@/core/core.mjs";
-import { getPipelineSnapshot, type PipelineCounters } from "@/core/executor/pipeline.mts";
-import { coreEvents } from "../../../core/events.mts";
+import {
+  committedUpTo,
+  getPipelineSnapshot,
+  pipelineTypeStats,
+  type PipelineCounters,
+} from "@/core/executor/pipeline.mts";
+import { onSimulatorChange } from "./pipelineCycle";
 
 export default defineComponent({
   props: {
@@ -40,18 +45,20 @@ export default defineComponent({
       stats: stats as Map<string, Stat>,
       status,
       render: false, // toggle this to trigger reactive recalculation
+      unsubscribe: null as (() => void) | null,
       currentRepresentation: this.representation, // Local state for toggle
     };
   },
 
   mounted() {
     // Subscribe to stats update events from core
-    coreEvents.on("stats-updated", this.onStatsUpdated);
+    // At most once per frame: Run executes many instructions in a row.
+    this.unsubscribe = onSimulatorChange(this.onStatsUpdated);
   },
 
   beforeUnmount() {
     // Clean up event listener
-    coreEvents.off("stats-updated", this.onStatsUpdated);
+    this.unsubscribe?.();
   },
 
   computed: {
@@ -89,17 +96,8 @@ export default defineComponent({
           ? snapshot.revealCycleLimit
           : snapshot.counters.totalCycles;
 
-      const byType = new Map<string, Stat>();
-      for (const row of snapshot.rows) {
-        if (row.flushed || !row.type) continue;
-        const cycles = row.timeline.filter((token, idx) => token !== "" && idx < limit).length;
-        if (cycles === 0) continue;
-        const entry = byType.get(row.type) ?? { instructions: 0, cycles: 0 };
-        entry.instructions += 1;
-        entry.cycles += cycles;
-        byType.set(row.type, entry);
-      }
-      return byType;
+      // Running totals from the core, corrected only for the newest rows.
+      return pipelineTypeStats(snapshot, limit);
     },
 
     countTitle(): string {
@@ -127,10 +125,7 @@ export default defineComponent({
             ? this.pipelineSnapshot.revealCycleLimit
             : this.pipelineSnapshot.counters.totalCycles;
 
-        return this.pipelineSnapshot.rows.filter(row =>
-          !row.flushed &&
-          row.timeline.some((token, idx) => token !== "" && idx + 1 <= limit),
-        ).length;
+        return committedUpTo(this.pipelineSnapshot, limit);
       }
       return this.status.executedInstructions;
     },

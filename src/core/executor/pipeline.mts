@@ -129,7 +129,13 @@ export type PipelineRow = {
     id: number;
     asm: string;
     pc: string;
-    timeline: string[];
+    /**
+     * Cycle (1-based) of `tokens[0]`, 0 while the row is empty. Rows only keep the
+     * cycles they use: a long execution would otherwise store rows × cycles cells.
+     */
+    start: number;
+    /** Stage (or STALL/FLUSH) per cycle from `start` on; "" for an unused cycle. */
+    tokens: string[];
     /** Instruction class, used by the UI to place dependency arrows. */
     kind?: InstructionKind;
     /** Statistics category of the instruction (architecture `type`, e.g. "Memory access"). */
@@ -138,17 +144,132 @@ export type PipelineRow = {
     flushed?: boolean;
 };
 
+/** Token of the row in a cycle (1-based), "" when the row does not use it. */
+export function tokenAt(row: PipelineRow, cycle: number): string {
+    return row.tokens[cycle - row.start] ?? "";
+}
+
+/** Last cycle used by the row (0 when empty). */
+export function rowEnd(row: PipelineRow): number {
+    return row.tokens.length === 0 ? 0 : row.start + row.tokens.length - 1;
+}
+
+/**
+ * Rows that use `cycle`, in order, without scanning the whole execution. Rows are
+ * stored in fetch order, so their first cycles never decrease: a binary search finds
+ * the last row already fetched, and going back stops once rows keep having finished
+ * (in order, an instruction never completes before the ones ahead of it; the margin
+ * covers wrong-path rows and a design changed in the middle of the execution).
+ */
+export function rowsAtCycle(rows: readonly PipelineRow[], cycle: number): PipelineRow[] {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const start = rows[mid]!.start;
+        // Empty rows (start 0) never happen in practice; treat them as already fetched.
+        if (start <= cycle) lo = mid + 1;
+        else hi = mid;
+    }
+    const found: PipelineRow[] = [];
+    let finished = 0;
+    for (let i = lo - 1; i >= 0 && finished < ROWS_AT_CYCLE_MARGIN; i -= 1) {
+        const row = rows[i]!;
+        if (rowEnd(row) < cycle) {
+            finished += 1;
+            continue;
+        }
+        finished = 0;
+        if (tokenAt(row, cycle) !== "") found.push(row);
+    }
+    return found.reverse();
+}
+const ROWS_AT_CYCLE_MARGIN = 64;
+
+/** Cycles the row uses up to `limit` (inclusive). */
+function cyclesUpTo(row: PipelineRow, limit: number): number {
+    let cycles = 0;
+    const last = Math.min(row.tokens.length, limit - row.start + 1);
+    for (let i = 0; i < last; i += 1) if (row.tokens[i] !== "") cycles += 1;
+    return cycles;
+}
+
+/**
+ * Visits the committed rows that still use cycles after `limit` (the newest ones),
+ * stopping as `rowsAtCycle` does once rows keep having finished.
+ */
+function forEachRowAfter(rows: readonly PipelineRow[], limit: number, visit: (row: PipelineRow) => void): void {
+    let finished = 0;
+    for (let i = rows.length - 1; i >= 0 && finished < ROWS_AT_CYCLE_MARGIN; i -= 1) {
+        const row = rows[i]!;
+        if (rowEnd(row) <= limit) {
+            finished += 1;
+            continue;
+        }
+        finished = 0;
+        if (!row.flushed) visit(row);
+    }
+}
+
+/**
+ * Per instruction type, instructions that entered the pipeline and cycles spent in it
+ * up to cycle `limit` (the revealed one while stepping cycle by cycle). Starts from
+ * the running totals and only corrects the newest rows, which may go past `limit`.
+ */
+export function pipelineTypeStats(
+    snapshot: Pick<PipelineSnapshot, "rows" | "typeTotals">,
+    limit: number,
+): Map<string, { instructions: number; cycles: number }> {
+    const result = new Map<string, { instructions: number; cycles: number }>();
+    for (const [type, total] of Object.entries(snapshot.typeTotals)) result.set(type, { ...total });
+    forEachRowAfter(snapshot.rows, limit, row => {
+        const entry = row.type ? result.get(row.type) : undefined;
+        if (!entry) return;
+        const shown = cyclesUpTo(row, limit);
+        entry.cycles -= cyclesUpTo(row, Infinity) - shown;
+        if (shown === 0) entry.instructions -= 1;
+    });
+    for (const [type, entry] of result) if (entry.instructions <= 0) result.delete(type);
+    return result;
+}
+
+/** Committed instructions that entered the pipeline by cycle `limit`. */
+export function committedUpTo(
+    snapshot: Pick<PipelineSnapshot, "rows" | "counters">,
+    limit: number,
+): number {
+    let count = snapshot.counters.committedInstructions;
+    forEachRowAfter(snapshot.rows, limit, row => {
+        if (row.start > limit) count -= 1;
+    });
+    return count;
+}
+
+/** Whole timeline from cycle 1 (index = cycle - 1): handy for tests and debugging. */
+export function expandTimeline(row: PipelineRow): string[] {
+    return row.tokens.length === 0
+        ? []
+        : [...Array<string>(row.start - 1).fill(""), ...row.tokens];
+}
+
 type PipelineSnapshot = {
     enabled: boolean;
     config: PipelineConfig;
     counters: PipelineCounters;
-    rows: PipelineRow[];
-    dependencies: PipelineDependency[];
+    /** Shared and frozen: rows never change once scheduled. */
+    rows: readonly PipelineRow[];
+    dependencies: readonly PipelineDependency[];
     /** Physical stages of the current design, in order. */
     stages: PhysicalStage[];
     revealCycleLimit: number | null;
     phaseSteppingActive: boolean;
     nextFetchCycle: number;
+    /**
+     * Per instruction type (architecture `type`): committed instructions and the cycles
+     * they spend in the pipeline, kept as they are scheduled so views need not add
+     * up every row.
+     */
+    typeTotals: Readonly<Record<string, { instructions: number; cycles: number }>>;
 };
 
 /** Cycle at which an instruction enters each physical stage, plus the cycle after the last ends. */
@@ -449,6 +570,7 @@ const emptyCounters = (): PipelineCounters => ({
 let config: PipelineConfig = { ...defaultConfig };
 let counters: PipelineCounters = emptyCounters();
 let rows: PipelineRow[] = [];
+let typeTotals: Record<string, { instructions: number; cycles: number }> = {};
 let dependencies: PipelineDependency[] = [];
 let nextInstructionId = 1;
 let nextFlushedId = -1;
@@ -469,6 +591,16 @@ const lastReaderByReg = new Map<string, number>();
 const doneCycleById = new Map<number, number>();
 
 const MAX_EVENTS = 300;
+
+// Bumped on every change of the pipeline state: snapshots are cached per version, so
+// all the views refreshing after one change share the same one.
+let stateVersion = 0;
+let cachedSnapshot: { version: number; snapshot: PipelineSnapshot & { events: string[] } } | null = null;
+
+function notifyChanged(): void {
+    stateVersion += 1;
+    coreEvents.emit("stats-updated");
+}
 
 function addEvent(cycle: number, line: string): void {
     eventLog.push({ cycle, seq: eventSeq++, text: line });
@@ -681,7 +813,7 @@ export function setPipelineConfig(partial: Partial<PipelineConfig>): void {
         );
     }
 
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }
 
 export function applyPipelinePreset(presetId: PipelinePresetId): void {
@@ -696,6 +828,7 @@ export function isPipelineEnabled(): boolean {
 
 export function resetPipelineState(): void {
     counters = emptyCounters();
+    typeTotals = {};
     rows = [];
     dependencies = [];
     nextInstructionId = 1;
@@ -712,31 +845,50 @@ export function resetPipelineState(): void {
     lastReaderByReg.clear();
     doneCycleById.clear();
     registerAliasCache = null;
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }
 
 export function getPipelineSnapshot(): PipelineSnapshot & { events: string[] } {
-    return {
+    if (cachedSnapshot?.version === stateVersion) {
+        return cachedSnapshot.snapshot;
+    }
+    const snapshot = Object.freeze({
         enabled: config.enabled,
         config: getPipelineConfig(),
         counters: { ...counters },
-        dependencies: dependencies.map(dep => ({ ...dep })),
+        // Rows and dependencies are frozen when created: share them instead of copying.
+        dependencies: Object.freeze(dependencies.slice()),
         stages: getPipelineStages(),
         revealCycleLimit,
         phaseSteppingActive,
         nextFetchCycle,
-        rows: rows.map(row => ({
-            id: row.id,
-            asm: row.asm,
-            pc: row.pc,
-            timeline: [...row.timeline],
-            kind: row.kind,
-            type: row.type,
-            flushed: row.flushed ?? false,
-        })),
+        typeTotals: Object.freeze(
+            Object.fromEntries(Object.entries(typeTotals).map(([type, total]) => [type, { ...total }])),
+        ),
+        rows: Object.freeze(rows.slice()),
         events: [...eventLog]
             .sort((a, b) => a.cycle - b.cycle || a.seq - b.seq)
             .map(e => `C${e.cycle}: ${e.text}`),
+    });
+    cachedSnapshot = { version: stateVersion, snapshot };
+    return snapshot;
+}
+
+/**
+ * Just what the cycle-by-cycle controls need, without building a whole snapshot (they
+ * ask after every instruction they prefetch).
+ */
+export function getPipelineProgress(): {
+    phaseSteppingActive: boolean;
+    revealCycleLimit: number | null;
+    nextFetchCycle: number;
+    counters: { totalCycles: number };
+} {
+    return {
+        phaseSteppingActive,
+        revealCycleLimit,
+        nextFetchCycle,
+        counters: { totalCycles: counters.totalCycles },
     };
 }
 
@@ -747,13 +899,13 @@ export function getPipelineSnapshot(): PipelineSnapshot & { events: string[] } {
 export function disablePhaseStepping(): void {
     phaseSteppingActive = false;
     revealCycleLimit = null;
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }
 
 export function syncPhaseSteppingToCurrent(): void {
     if (!phaseSteppingActive) return;
     revealCycleLimit = counters.totalCycles;
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }
 
 export function startCycleStepping(): void {
@@ -762,7 +914,7 @@ export function startCycleStepping(): void {
         // Start revealing from already simulated cycles to allow smooth Step/Cycle Step switching.
         revealCycleLimit = counters.totalCycles;
     }
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }
 
 export function advanceCycleStepping(): number {
@@ -771,13 +923,13 @@ export function advanceCycleStepping(): number {
     }
 
     revealCycleLimit = (revealCycleLimit ?? 0) + 1;
-    coreEvents.emit("stats-updated");
+    notifyChanged();
     return revealCycleLimit;
 }
 
 export function hasAnyTimelineTokenAtCycle(cycle: number): boolean {
     if (cycle <= 0) return false;
-    return rows.some(row => (row.timeline[cycle - 1] || "") !== "");
+    return rowsAtCycle(rows, cycle).length > 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -786,13 +938,19 @@ export function hasAnyTimelineTokenAtCycle(cycle: number): boolean {
 
 function setTokens(row: PipelineRow, token: string, start: number, end: number): void {
     // Fills cycles [start, end) (1-based cycles).
+    if (end <= start) return;
+    if (row.tokens.length === 0) {
+        row.start = start;
+    } else if (start < row.start) {
+        row.tokens.unshift(...Array<string>(row.start - start).fill(""));
+        row.start = start;
+    }
     for (let c = start; c < end; c += 1) {
-        while (row.timeline.length < c) row.timeline.push("");
-        row.timeline[c - 1] = token;
+        const idx = c - row.start;
+        while (row.tokens.length < idx) row.tokens.push("");
+        row.tokens[idx] = token;
     }
-    if (row.timeline.length > counters.totalCycles) {
-        counters.totalCycles = row.timeline.length;
-    }
+    counters.totalCycles = Math.max(counters.totalCycles, rowEnd(row));
 }
 
 /** Writes stage tokens (and STALL for extra cycles in a stage) up to `cutoff` (exclusive). */
@@ -855,12 +1013,14 @@ function scheduleFlushedRow(
         id: nextFlushedId--,
         asm: "(flushed)",
         pc,
-        timeline: [],
+        start: 0,
+        tokens: [],
         flushed: true,
     };
     paintRow(row, stages, times, lat, redirect);
     setTokens(row, "FLUSH", redirect, redirect + 1);
-    rows.push(row);
+    Object.freeze(row.tokens);
+    rows.push(Object.freeze(row));
     return times;
 }
 
@@ -878,19 +1038,19 @@ function recordDependencies(
         const producerId = producers.get(src)?.id;
         if (inFlight(producerId) && !seen.RAW.has(src)) {
             seen.RAW.add(src);
-            dependencies.push({ type: "RAW", fromId: producerId, toId: instructionId, register: src });
+            dependencies.push(Object.freeze({ type: "RAW", fromId: producerId, toId: instructionId, register: src }));
         }
     }
     for (const dst of parsed.dst) {
         const readerId = lastReaderByReg.get(dst);
         if (inFlight(readerId) && readerId !== instructionId && !seen.WAR.has(dst)) {
             seen.WAR.add(dst);
-            dependencies.push({ type: "WAR", fromId: readerId, toId: instructionId, register: dst });
+            dependencies.push(Object.freeze({ type: "WAR", fromId: readerId, toId: instructionId, register: dst }));
         }
         const writerId = producers.get(dst)?.id;
         if (inFlight(writerId) && !seen.WAW.has(dst)) {
             seen.WAW.add(dst);
-            dependencies.push({ type: "WAW", fromId: writerId, toId: instructionId, register: dst });
+            dependencies.push(Object.freeze({ type: "WAW", fromId: writerId, toId: instructionId, register: dst }));
         }
     }
 
@@ -1042,12 +1202,19 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
         id,
         asm,
         pc: `0x${committed.pcBefore.toString(16)}`,
-        timeline: [],
+        start: 0,
+        tokens: [],
         kind,
         type: committed.instructionType,
     };
     paintRow(row, stages, times, lat);
-    rows.push(row);
+    if (row.type) {
+        const total = (typeTotals[row.type] ??= { instructions: 0, cycles: 0 });
+        total.instructions += 1;
+        total.cycles += row.tokens.filter(token => token !== "").length;
+    }
+    Object.freeze(row.tokens);
+    rows.push(Object.freeze(row));
 
     // --- Hazard accounting.
     if (rawStall > 0 && rawProducer) {
@@ -1205,5 +1372,5 @@ export function recordPipelineInstruction(committed: CommittedInstruction): void
     nextInstructionId += 1;
 
     status.clkCycles = counters.totalCycles;
-    coreEvents.emit("stats-updated");
+    notifyChanged();
 }

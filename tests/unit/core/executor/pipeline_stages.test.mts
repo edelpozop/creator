@@ -7,6 +7,7 @@ import {
     getDefaultPipelineConfig,
     getPipelineConfig,
     getPipelinePenalties,
+    expandTimeline,
     getPipelineSnapshot,
     getPipelineStages,
     LOGICAL_STAGES,
@@ -15,8 +16,13 @@ import {
     PIPELINE_PRESETS,
     recordPipelineInstruction,
     resetPipelineState,
+    committedUpTo,
+    pipelineTypeStats,
+    rowEnd,
+    rowsAtCycle,
     setPipelineConfig,
     stageRoles,
+    tokenAt,
     type PipelineConfig,
     type PipelineLayout,
     type PipelineRow,
@@ -55,11 +61,19 @@ function feed(program: Entry[], startPc = 0n): bigint {
     return pc;
 }
 
+type TimelineRow = PipelineRow & { timeline: string[] };
+
+/** Snapshot whose rows also carry the whole timeline from cycle 1 (index = cycle - 1). */
+function snapshotWithTimeline() {
+    const snap = getPipelineSnapshot();
+    return { ...snap, rows: snap.rows.map((row): TimelineRow => ({ ...row, timeline: expandTimeline(row) })) };
+}
+
 function simulate(program: Entry[], cfg: Partial<PipelineConfig> = {}) {
     resetPipelineState();
     setPipelineConfig({ ...getDefaultPipelineConfig(), ...cfg, enabled: true });
     feed(program);
-    return getPipelineSnapshot();
+    return snapshotWithTimeline();
 }
 
 const ALL_LAYOUTS = Object.keys(PIPELINE_LAYOUTS) as PipelineLayout[];
@@ -141,7 +155,7 @@ function randomConfig(seed: number, unitLatencies = false): Partial<PipelineConf
 /* ------------------------------------------------------------------------- */
 
 /** Physical stage the row occupies in each cycle (a STALL stays in the previous stage). */
-function occupancy(row: PipelineRow, names: Set<string>): (string | null)[] {
+function occupancy(row: TimelineRow, names: Set<string>): (string | null)[] {
     let current: string | null = null;
     return row.timeline.map(token => {
         if (names.has(token)) current = token;
@@ -150,9 +164,9 @@ function occupancy(row: PipelineRow, names: Set<string>): (string | null)[] {
     });
 }
 
-const firstCycle = (row: PipelineRow, test: (token: string) => boolean) =>
+const firstCycle = (row: TimelineRow, test: (token: string) => boolean) =>
     row.timeline.findIndex(test) + 1;
-const lastCycle = (row: PipelineRow, test: (token: string) => boolean) =>
+const lastCycle = (row: TimelineRow, test: (token: string) => boolean) =>
     row.timeline.findLastIndex(test) + 1;
 const hasRole = (role: string) => (token: string) => (stageRoles(token) as string[]).includes(role);
 
@@ -487,7 +501,7 @@ Deno.test("mid-execution: switching to a deeper or shallower design does not bre
     setPipelineConfig({ ...PIPELINE_PRESETS.three_stage.config });
     feed([["add x7, x6, x5"]], pc);
 
-    const snap = getPipelineSnapshot();
+    const snap = snapshotWithTimeline();
     assertEquals(snap.counters.committedInstructions, 5);
     assert(
         snap.events.some(e => e.includes("Configuration changed mid-execution")),
@@ -513,7 +527,7 @@ Deno.test("mid-execution: reset after a structure change schedules cleanly", () 
     resetPipelineState();
     setPipelineConfig({ ...getDefaultPipelineConfig(), enabled: true });
     feed([["add x1, x2, x3"], ["add x4, x5, x6"]]);
-    const snap = getPipelineSnapshot();
+    const snap = snapshotWithTimeline();
     assertEquals(snap.counters.totalCycles, 6);
     assertEquals(snap.rows[0]!.timeline.join(" "), "IF ID EX MEM WB");
     assertEquals(snap.events.length, 0);
@@ -559,4 +573,105 @@ Deno.test("scenario: logical stages always appear in program order inside each d
         const unique = roles.filter((role, idx) => roles.indexOf(role) === idx);
         assertEquals(unique, LOGICAL_STAGES, layout);
     }
+});
+
+/* ------------------------------------------------------------------------- */
+/* Storage and snapshots (performance)                                       */
+/* ------------------------------------------------------------------------- */
+
+Deno.test("storage: rows keep only the cycles they use", () => {
+    const program: Entry[] = Array.from({ length: 300 }, (_, i) => [`add x${1 + (i % 5)}, x6, x7`]);
+    resetPipelineState();
+    setPipelineConfig({ ...getDefaultPipelineConfig(), enabled: true });
+    feed(program);
+    const snap = getPipelineSnapshot();
+    // 5 stages, no stalls: 5 tokens per row, whatever cycle the row starts in.
+    assert(snap.rows.every(row => row.tokens.length === 5), "5 tokens per row");
+    const last = snap.rows[snap.rows.length - 1]!;
+    assertEquals([last.start, rowEnd(last)], [300, 304]);
+    assertEquals(snap.counters.totalCycles, 304);
+    assertEquals([tokenAt(last, 299), tokenAt(last, 300), tokenAt(last, 304), tokenAt(last, 305)], ["", "IF", "WB", ""]);
+});
+
+Deno.test("snapshots: cached until something changes, rows shared and frozen", () => {
+    resetPipelineState();
+    setPipelineConfig({ ...getDefaultPipelineConfig(), enabled: true });
+    feed([["lw x1, 0(x2)"], ["add x3, x1, x4"]]);
+    const a = getPipelineSnapshot();
+    assert(a === getPipelineSnapshot(), "same snapshot while nothing changes");
+    assert(Object.isFrozen(a) && Object.isFrozen(a.rows) && Object.isFrozen(a.rows[0]!), "frozen");
+    assert(Object.isFrozen(a.rows[0]!.tokens) && Object.isFrozen(a.dependencies[0]!), "frozen tokens and dependencies");
+
+    feed([["sub x5, x3, x1"]], 8n);
+    const b = getPipelineSnapshot();
+    assert(a !== b, "new snapshot after an instruction");
+    assertEquals([a.rows.length, b.rows.length], [2, 3]);
+    assert(a.rows[0] === b.rows[0], "old rows are shared, not copied");
+
+    setPipelineConfig({ forwardingEnabled: false });
+    assert(getPipelineSnapshot() !== b, "new snapshot after a config change");
+    const c = getPipelineSnapshot();
+    resetPipelineState();
+    assertEquals(getPipelineSnapshot().rows.length, 0);
+    assertEquals(c.rows.length, 3, "an old snapshot is not changed by a reset");
+});
+
+Deno.test("rowsAtCycle: same rows as a full scan, on random programs and designs", () => {
+    const failures: string[] = [];
+    for (let seed = 1; seed <= 200; seed += 1) {
+        resetPipelineState();
+        setPipelineConfig({ ...getDefaultPipelineConfig(), ...randomConfig(seed * 7919 + 3), enabled: true });
+        let pc = feed(randomProgram(seed));
+        // Change the design in the middle of the execution too.
+        setPipelineConfig({ ...randomConfig(seed * 31 + 11) });
+        pc = feed(randomProgram(seed + 5000), pc);
+        feed(randomProgram(seed + 9000), pc);
+        const snap = getPipelineSnapshot();
+        for (let cycle = 0; cycle <= snap.counters.totalCycles + 1; cycle += 1) {
+            const expected = snap.rows.filter(row => tokenAt(row, cycle) !== "").map(row => row.id);
+            const got = rowsAtCycle(snap.rows, cycle).map(row => row.id);
+            if (JSON.stringify(expected) !== JSON.stringify(got)) {
+                failures.push(`seed ${seed} cycle ${cycle}: ${got} != ${expected}`);
+                break;
+            }
+        }
+    }
+    assertEquals(failures.slice(0, 5), []);
+});
+
+Deno.test("type stats: running totals match adding every row, at any revealed cycle", () => {
+    const types = ["Arithmetic integer", "Memory access", "Conditional bifurcation"];
+    const failures: string[] = [];
+    for (let seed = 1; seed <= 150; seed += 1) {
+        resetPipelineState();
+        setPipelineConfig({ ...getDefaultPipelineConfig(), ...randomConfig(seed * 613 + 1), enabled: true });
+        let pc = 0n;
+        for (const [i, [asm, target]] of randomProgram(seed).entries()) {
+            const pcAfter = target !== undefined ? BigInt(target) : pc + 4n;
+            recordPipelineInstruction({ asm, pcBefore: pc, pcAfter, nwords: 1, instructionType: types[i % 3] });
+            pc = pcAfter;
+        }
+        const snap = getPipelineSnapshot();
+        for (let limit = 0; limit <= snap.counters.totalCycles; limit += 1) {
+            const expected = new Map<string, { instructions: number; cycles: number }>();
+            let committed = 0;
+            for (const row of snap.rows) {
+                if (row.flushed) continue;
+                const cycles = row.tokens.filter((t, i) => t !== "" && row.start + i <= limit).length;
+                if (cycles > 0) committed += 1;
+                if (!row.type || cycles === 0) continue;
+                const entry = expected.get(row.type) ?? { instructions: 0, cycles: 0 };
+                entry.instructions += 1;
+                entry.cycles += cycles;
+                expected.set(row.type, entry);
+            }
+            const got = pipelineTypeStats(snap, limit);
+            const sorted = (m: Map<string, unknown>) => JSON.stringify([...m].sort());
+            if (sorted(got) !== sorted(expected) || committedUpTo(snap, limit) !== committed) {
+                failures.push(`seed ${seed} limit ${limit}: ${sorted(got)} != ${sorted(expected)}`);
+                break;
+            }
+        }
+    }
+    assertEquals(failures.slice(0, 3), []);
 });

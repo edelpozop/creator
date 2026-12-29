@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from "vue";
 import {
   getPipelineSnapshot,
+  rowsAtCycle,
+  stageRoles,
   type LogicalStage,
+  type PipelineRow,
 } from "@/core/executor/pipeline.mts";
-import { coreEvents, CoreEventTypes } from "@/core/events.mts";
-import { displayedCycle, liveCycle, pinCycle, pinnedCycle } from "./pipelineCycle";
+import { displayedCycle, liveCycle, onSimulatorChange, pinCycle, pinnedCycle } from "./pipelineCycle";
 
 const props = defineProps({
   instructions: {
@@ -26,7 +28,8 @@ const ROLE_TITLES: Record<LogicalStage, string> = {
   WB: "Write Back",
 };
 
-const snapshot = ref(getPipelineSnapshot());
+// Snapshots are immutable: a shallow ref avoids making thousands of rows reactive.
+const snapshot = shallowRef(getPipelineSnapshot());
 
 /** Physical stages of the current design ("IF1", "IF2", "EX/MEM"...), with display data. */
 const stages = computed(() =>
@@ -49,13 +52,14 @@ function refresh() {
   snapshot.value = getPipelineSnapshot();
 }
 
+let unsubscribe: (() => void) | null = null;
 onMounted(() => {
-  coreEvents.on(CoreEventTypes.STATS_UPDATED, refresh);
+  unsubscribe = onSimulatorChange(refresh);
   refresh();
 });
 
 onBeforeUnmount(() => {
-  coreEvents.off(CoreEventTypes.STATS_UPDATED, refresh);
+  unsubscribe?.();
 });
 
 const live = computed(() => liveCycle(snapshot.value));
@@ -100,22 +104,28 @@ function instructionText(row: { pc: string; asm: string; flushed?: boolean }): s
   return row.flushed ? "(wrong path)" : row.asm;
 }
 
-/** Length of the run of `token` around index `idx`, and the position of `idx` in it. */
-function runInfo(timeline: string[], idx: number, token: string) {
+/** Length of the run of `token` around index `idx` of the row's tokens, and the position of `idx` in it. */
+function runInfo(tokens: readonly string[], idx: number, token: string) {
   let start = idx;
-  while (start > 0 && timeline[start - 1] === token) start -= 1;
+  while (start > 0 && tokens[start - 1] === token) start -= 1;
   let end = idx;
-  while (end + 1 < timeline.length && timeline[end + 1] === token) end += 1;
+  while (end + 1 < tokens.length && tokens[end + 1] === token) end += 1;
   return { step: idx - start + 1, total: end - start + 1 };
 }
 
 /** Stage the instruction was in before a STALL/FLUSH token at `idx`. */
-function stageBefore(timeline: string[], idx: number): string {
+function stageBefore(tokens: readonly string[], idx: number): string {
   for (let j = idx - 1; j >= 0; j -= 1) {
-    const token = timeline[j] ?? "";
+    const token = tokens[j] ?? "";
     if (stageNames.value.has(token)) return token;
   }
   return stages.value[0]?.name ?? "";
+}
+
+/** Last cycle in which the row writes back (0 if it never does). */
+function lastWriteBack(row: PipelineRow): number {
+  const idx = row.tokens.findLastIndex(token => stageRoles(token).includes("WB"));
+  return idx < 0 ? 0 : row.start + idx;
 }
 
 type Occupant = {
@@ -148,27 +158,29 @@ const occupancy = computed(() => {
   for (const stage of stages.value) byStage[stage.name] = [];
   const c = cycle.value;
   if (c <= 0) return byStage;
-  const idx = c - 1;
   const cfg = snapshot.value.config;
-  const rowsById = new Map(snapshot.value.rows.map(row => [row.id, row]));
+  // Only the instructions in flight in this cycle, not the whole execution.
+  const active = rowsAtCycle(snapshot.value.rows, c);
+  const activeById = new Map<number, PipelineRow>(active.map(row => [row.id, row]));
 
-  for (const row of snapshot.value.rows) {
-    const token = row.timeline[idx];
+  for (const row of active) {
+    const idx = c - row.start;
+    const token = row.tokens[idx];
     if (!token) continue;
 
     let stage: string;
     let status: Occupant["status"] = "work";
     let run = { step: 1, total: 1 };
     if (token === "STALL") {
-      stage = stageBefore(row.timeline, idx);
+      stage = stageBefore(row.tokens, idx);
       status = "stall";
-      run = runInfo(row.timeline, idx, "STALL");
+      run = runInfo(row.tokens, idx, "STALL");
     } else if (token === "FLUSH") {
-      stage = stageBefore(row.timeline, idx);
+      stage = stageBefore(row.tokens, idx);
       status = "flush";
     } else if (stageNames.value.has(token)) {
       stage = token;
-      run = runInfo(row.timeline, idx, token);
+      run = runInfo(row.tokens, idx, token);
     } else {
       continue;
     }
@@ -176,11 +188,14 @@ const occupancy = computed(() => {
     // Operands bypassed into EX on its first cycle (producer has not written back yet).
     const forwards: string[] = [];
     if (stage === firstExecuteStage.value && status === "work" && run.step === 1 && cfg.forwardingEnabled) {
-      for (const dep of snapshot.value.dependencies) {
+      // Dependencies are recorded in program order: only the last ones can be this row's.
+      const deps = snapshot.value.dependencies;
+      for (let i = deps.length - 1; i >= 0 && deps[i]!.toId >= row.id; i -= 1) {
+        const dep = deps[i]!;
         if (dep.type !== "RAW" || dep.toId !== row.id) continue;
-        const producer = rowsById.get(dep.fromId);
-        const producerWb = producer ? producer.timeline.lastIndexOf("WB") + 1 : 0;
-        if (producerWb >= c) forwards.push(`${dep.register} ← I${dep.fromId}`);
+        // A producer that has not written back yet is still in flight in this cycle.
+        const producer = activeById.get(dep.fromId);
+        if (producer && lastWriteBack(producer) >= c) forwards.push(`${dep.register} ← I${dep.fromId}`);
       }
     }
 
