@@ -52,6 +52,7 @@ import MobileArchitectureSelect from "./components/mobile/MobileArchitectureSele
 import MobileInstructionsView from "./components/mobile/MobileInstructionsView.vue";
 import MobileDataView from "./components/mobile/MobileDataView.vue";
 import MobileArchitectureView from "./components/mobile/MobileArchitectureView.vue";
+import MobileILPView from "./components/mobile/MobileILPView.vue";
 
 import ActivityBar from "./components/general/ActivityBar.vue";
 
@@ -92,6 +93,7 @@ export default {
     MobileInstructionsView,
     MobileDataView,
     MobileArchitectureView,
+    MobileILPView,
 
     SelectArchitecture,
     ArchitectureView,
@@ -152,6 +154,7 @@ export default {
         | "code"
         | "instructions"
         | "data"
+        | "ilp"
         | "architecture"
         | "settings",
 
@@ -660,7 +663,7 @@ export default {
 
     // Handle mobile view changes from navbar
     handleMobileViewChange(
-      view: "code" | "instructions" | "data" | "architecture" | "settings",
+      view: "code" | "instructions" | "data" | "ilp" | "architecture" | "settings",
     ) {
       this.mobileView = view;
     },
@@ -977,6 +980,24 @@ export default {
     :callee_frame="callee_frame!"
     :mobile_data_view="mobileDataView"
     @update:mobile_data_view="mobileDataView = $event"
+  />
+
+  <!-------------------->
+  <!-- Mobile Pipeline (ILP) View -->
+  <!-------------------->
+
+  <MobileILPView
+    v-if="
+      isMobile &&
+      mobileView === 'ilp' &&
+      creator_mode !== 'select_architecture'
+    "
+    :instructions="instructions"
+    :browser="browser!"
+    :os="os!"
+    :dark="dark!"
+    :stat_representation="stat_representation"
+    :stat_type="stat_type"
   />
 
   <!-------------------->

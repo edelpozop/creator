@@ -6,7 +6,7 @@
  * once the user picks one (stage view controls or a timeline column header).
  */
 import { ref } from "vue";
-import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import { getPipelineSnapshot, setPipelineConfig } from "@/core/executor/pipeline.mts";
 import { coreEvents, CoreEventTypes } from "@/core/events.mts";
 
 export const pinnedCycle = ref<number | null>(null);
@@ -59,4 +59,22 @@ export function onSimulatorChange(callback: () => void): () => void {
     if (frame !== null) cancel(frame);
     frame = null;
   };
+}
+
+/*
+ * The pipeline is simulated only while a pipeline view is open (the desktop ILP view
+ * or the mobile one). Both may briefly coexist, e.g. rotating a tablet swaps one for
+ * the other and the new one can be created before the old one is gone: count the
+ * open views so closing the old one does not switch the pipeline off.
+ */
+let openPipelineViews = 0;
+
+export function acquirePipeline(): void {
+  openPipelineViews += 1;
+  if (openPipelineViews === 1) setPipelineConfig({ enabled: true });
+}
+
+export function releasePipeline(): void {
+  openPipelineViews = Math.max(0, openPipelineViews - 1);
+  if (openPipelineViews === 0) setPipelineConfig({ enabled: false });
 }

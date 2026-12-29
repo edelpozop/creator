@@ -3,13 +3,14 @@ import { defineComponent, type PropType } from "vue";
 
 import type { StackFrame } from "@/core/memory/StackTracker.mjs";
 import { architecture } from "@/core/core.mjs";
-import { getPipelineSnapshot, setPipelineConfig } from "@/core/executor/pipeline.mts";
-import { onSimulatorChange } from "./simulator/pipelineCycle";
+import { getPipelineSnapshot } from "@/core/executor/pipeline.mts";
+import { acquirePipeline, releasePipeline } from "./simulator/pipelineCycle";
 
 import TableExecution from "./simulator/TableExecution.vue";
 import PipelineConfig from "./simulator/PipelineConfig.vue";
 import PipelineTimeline from "./simulator/PipelineTimeline.vue";
 import PipelineStages from "./simulator/PipelineStages.vue";
+import PipelineEvents from "./simulator/PipelineEvents.vue";
 import Stats from "./simulator/Stats.vue";
 
 export default defineComponent({
@@ -35,6 +36,7 @@ export default defineComponent({
     TableExecution,
     PipelineConfig,
     PipelineTimeline,
+    PipelineEvents,
     PipelineStages,
     Stats,
   },
@@ -43,36 +45,17 @@ export default defineComponent({
       architecture,
       // Controls user/loaded text source for both Instructions and Pipeline panes.
       instructionDisplayMode: "user",
-      pipelineEvents: [] as string[],
-      unsubscribeEvents: null as (() => void) | null,
     };
   },
   created() {
     // The pipeline is simulated only while the ILP view is open. Runs before the
     // children are set up, so PipelineConfig already reads `enabled: true`.
-    setPipelineConfig({ enabled: true });
-  },
-  mounted() {
-    // At most once per frame: Run executes many instructions in a row.
-    this.unsubscribeEvents = onSimulatorChange(this.refreshEvents);
-    this.refreshEvents();
+    acquirePipeline();
   },
   beforeUnmount() {
-    this.unsubscribeEvents?.();
-    setPipelineConfig({ enabled: false });
+    releasePipeline();
   },
   methods: {
-    refreshEvents() {
-      const snapshot = getPipelineSnapshot();
-      const limit =
-        snapshot.phaseSteppingActive && snapshot.revealCycleLimit !== null
-          ? snapshot.revealCycleLimit
-          : Infinity;
-      // Events are prefixed "C<cycle>:"; hide the ones beyond the revealed cycle.
-      this.pipelineEvents = snapshot.events
-        .filter(e => Number(/^C(\d+):/.exec(e)?.[1] ?? 0) <= limit)
-        .reverse();
-    },
     onInstructionDisplayModeChanged(mode: "user" | "loaded") {
       this.instructionDisplayMode = mode;
     },
@@ -281,7 +264,9 @@ export default defineComponent({
 
       <b-row class="g-2 ilp-main-row">
         <!-- Left (narrow): the program, at least 20 instructions tall -->
-        <b-col cols="12" lg="3" class="ilp-stack-col">
+        <!-- When the columns stack (tablets), the pipeline goes first and the program
+             after it, shorter. -->
+        <b-col cols="12" lg="4" xl="3" class="ilp-stack-col order-2 order-lg-1">
           <div class="ilp-block ilp-instructions">
             <div class="section-title">Instructions</div>
             <TableExecution
@@ -296,7 +281,7 @@ export default defineComponent({
         </b-col>
 
         <!-- Right (wide): whole execution over time, and the detail of one cycle -->
-        <b-col cols="12" lg="9" class="ilp-stack-col">
+        <b-col cols="12" lg="8" xl="9" class="ilp-stack-col order-1 order-lg-2">
           <div class="ilp-block ilp-timeline">
             <PipelineTimeline
               :instructions="instructions"
@@ -315,7 +300,7 @@ export default defineComponent({
 
       <!-- Bottom: global numbers, event log and detailed statistics side by side -->
       <b-row class="g-2 ilp-stats-row">
-        <b-col cols="12" md="6" lg="2" class="ilp-stats-col">
+        <b-col cols="12" md="6" xl="2" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Global Stats</div>
             <Stats
@@ -330,18 +315,13 @@ export default defineComponent({
             />
           </div>
         </b-col>
-        <b-col cols="12" md="6" lg="4" class="ilp-stats-col">
+        <b-col cols="12" md="6" xl="4" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Pipeline Events</div>
-            <div v-if="pipelineEvents.length === 0" class="events-empty">
-              Hazards, forwarding and branch outcomes will appear here.
-            </div>
-            <ol v-else class="events-list">
-              <li v-for="(event, idx) in pipelineEvents" :key="idx">{{ event }}</li>
-            </ol>
+            <PipelineEvents />
           </div>
         </b-col>
-        <b-col cols="12" md="6" lg="3" class="ilp-stats-col">
+        <b-col cols="12" md="6" xl="3" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Instruction Stats</div>
             <Stats
@@ -355,7 +335,7 @@ export default defineComponent({
             />
           </div>
         </b-col>
-        <b-col cols="12" md="6" lg="3" class="ilp-stats-col">
+        <b-col cols="12" md="6" xl="3" class="ilp-stats-col">
           <div class="ilp-block">
             <div class="section-title">Pipeline Stats</div>
             <Stats
@@ -475,28 +455,6 @@ export default defineComponent({
   font-size: 0.9rem;
 }
 
-.events-empty {
-  font-size: 0.75rem;
-  opacity: 0.7;
-}
-
-.events-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  flex: 1 1 0;
-  min-height: 120px;
-  max-height: 320px;
-  overflow-y: auto;
-  font-family: monospace;
-  font-size: 0.75rem;
-
-  li {
-    padding: 1px 0;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.05);
-  }
-}
-
 .ilp-stats-col {
   display: flex;
   min-height: 0;
@@ -513,10 +471,16 @@ export default defineComponent({
   min-height: 0;
 }
 
+/* Tablets (portrait) and narrow windows: one column that scrolls inside the view. */
 @media (max-width: 991.98px) {
   #ilp-view {
-    height: auto;
-    overflow: auto;
+    // Below the top navbar; the page itself does not scroll.
+    height: calc(100vh - 50px);
+    height: calc(100dvh - 50px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
   .ilp-layout {
@@ -524,11 +488,36 @@ export default defineComponent({
   }
 
   .ilp-main-row {
-    min-height: 260px;
+    min-height: 0;
   }
 
   .ilp-stats-row {
     min-height: 0;
+  }
+
+  /* The timeline gets most of the screen... */
+  .ilp-stack-col > .ilp-block.ilp-timeline {
+    height: 55vh;
+    min-height: 260px;
+  }
+
+  /* ...and the program, also shown in the timeline, a shorter scrolling window. */
+  .ilp-stack-col > .ilp-block.ilp-instructions {
+    flex: 0 0 auto;
+    min-height: 0;
+    height: calc(11 * var(--inst-row-height) + 50px);
+  }
+}
+
+/* Short screens (tablets in landscape): a lower timeline leaves room for the stages. */
+@media (min-width: 992px) and (max-height: 900px) {
+  .ilp-stack-col > .ilp-block.ilp-timeline {
+    height: 46vh;
+    min-height: 220px;
+  }
+
+  .ilp-stack-col > .ilp-block.ilp-instructions {
+    min-height: calc(14 * var(--inst-row-height) + 50px);
   }
 }
 

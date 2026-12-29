@@ -326,6 +326,8 @@ function isBubble(stageIndex: number): boolean {
 
 <style scoped lang="scss">
 .stages-block {
+  // Layout follows the space this view gets, not the window (phones, split panes).
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
@@ -638,4 +640,67 @@ function isBubble(stageIndex: number): boolean {
   border: 1px solid var(--bs-border-color);
 }
 
+/*
+ * Narrow (phones): stages stacked top to bottom, each one a row with its name on the
+ * left, and the pipeline registers as horizontal bars between them.
+ */
+@container (max-width: 560px) {
+  .cycle-bar {
+    flex-wrap: wrap;
+    row-gap: 0.35rem;
+  }
+
+  .cycle-slider {
+    order: 3;
+    flex-basis: 100%;
+  }
+
+  .live-btn {
+    margin-left: auto;
+  }
+
+  .stages-flow,
+  .stages-flow.compact {
+    flex-direction: column;
+    overflow-x: visible;
+
+    .stage-box {
+      flex: 0 0 auto;
+      min-width: 0;
+      flex-direction: row;
+    }
+
+    .stage-head {
+      flex: 0 0 72px;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      border-bottom: 0;
+      border-right: 1px solid rgba(var(--stage-color), 0.35);
+      white-space: normal;
+    }
+
+    .stage-title {
+      display: block;
+      font-size: 0.6rem;
+      line-height: 1.15;
+    }
+
+    .stage-body {
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .latch {
+      flex: 0 0 10px;
+      flex-direction: row;
+    }
+
+    .latch-bar {
+      width: auto;
+      height: 4px;
+      flex: 0 1 60px;
+    }
+  }
+}
 </style>

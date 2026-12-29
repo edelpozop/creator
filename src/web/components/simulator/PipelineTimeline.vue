@@ -54,10 +54,14 @@ function refresh() {
 function followNewest() {
   const container = timelineContainer.value;
   if (!container) return;
-  container.scrollLeft = container.scrollWidth;
-
   const cycle = currentCycle.value;
   if (cycle <= 0) return;
+
+  // Keep the current cycle at the right edge. Not simply the end of the table: while
+  // stepping cycle by cycle the simulation is a few cycles ahead of what is shown.
+  const { colW } = metrics.value;
+  container.scrollLeft = Math.max(0, cycleLeft(cycle) + colW + colW / 2 - container.clientWidth);
+
   const busy = busyRowIndexes(cycle);
   if (busy.length > 0) {
     const last = busy[busy.length - 1]!;
@@ -151,6 +155,8 @@ function measure() {
     (cur.rowH !== next.rowH || cur.colW !== next.colW || cur.headerH !== next.headerH || cur.stickyW !== next.stickyW)
   ) {
     metrics.value = next;
+    // Positions computed with the old sizes are wrong: follow the execution again.
+    if (pinnedCycle.value === null && selectedRowId.value === null) nextTick(followNewest);
   }
 }
 
@@ -939,6 +945,8 @@ function timelineCellClass(token: string) {
 
 <style scoped lang="scss">
 .timeline-block {
+  // Layout follows the space this view gets, not the window (phones, split panes).
+  container-type: inline-size;
   /* Dependency colours: saturated on light backgrounds… */
   --dep-raw: #e03131;
   --dep-war: #1971c2;
@@ -1322,6 +1330,46 @@ function timelineCellClass(token: string) {
 
   .inst-text {
     text-decoration: line-through;
+  }
+}
+
+/*
+ * Narrow (phones): a thinner instruction column leaves room for the cycles, and the
+ * tools wrap under the title. Positions are measured, so nothing else changes.
+ */
+@container (max-width: 640px) {
+  .timeline-header {
+    flex-wrap: wrap;
+    row-gap: 0.3rem;
+  }
+
+  .timeline-tools {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+
+  .tools-label {
+    display: none;
+  }
+
+  .timeline-table .sticky-col {
+    width: 150px;
+    min-width: 150px;
+    max-width: 150px;
+  }
+
+  .timeline-table .inst-cell {
+    font-size: 0.8rem;
+  }
+
+  .timeline-table .inst-inner {
+    gap: 0.3rem;
+  }
+
+  .timeline-table .inst-id-box {
+    min-width: 1.8rem;
+    height: 1.25rem;
+    font-size: 0.7rem;
   }
 }
 </style>

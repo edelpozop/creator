@@ -98,6 +98,7 @@ export default defineComponent({
         | "code"
         | "instructions"
         | "data"
+        | "ilp"
         | "architecture"
         | "settings", // Track current mobile view
       showAnnouncementTooltip: false, // Show tooltip only when text is truncated
@@ -266,7 +267,7 @@ export default defineComponent({
       this.toggleDropdown(dropdownId, true);
     },
     setMobileView(
-      view: "code" | "instructions" | "data" | "architecture" | "settings",
+      view: "code" | "instructions" | "data" | "ilp" | "architecture" | "settings",
     ) {
       this.mobileView = view;
       // Emit event so parent components can react to view changes
@@ -771,6 +772,17 @@ export default defineComponent({
         <span class="bottom-nav-label">State</span>
       </button>
 
+      <!-- Pipeline (ILP) Tab -->
+      <button
+        class="bottom-nav-item"
+        :class="{ active: mobileView === 'ilp' }"
+        @click="setMobileView('ilp')"
+        aria-label="Pipeline"
+      >
+        <font-awesome-icon :icon="['fas', 'diagram-project']" />
+        <span class="bottom-nav-label">Pipeline</span>
+      </button>
+
       <!-- Architecture Tab -->
       <button
         class="bottom-nav-item"
@@ -874,7 +886,8 @@ export default defineComponent({
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 8px 12px;
+  padding: 8px 2px;
+  min-width: 0; // Six tabs share the width of small phones
   color: #6c757d;
   background: transparent;
   border: none;
@@ -940,6 +953,9 @@ export default defineComponent({
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: color 0.2s ease;
 
   // Smaller font on very small screens

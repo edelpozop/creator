@@ -24,7 +24,14 @@ const COLLAPSED_KEY = "creator-ilp-config-collapsed";
 const pipelineConfig = ref(getPipelineConfig());
 const instructionDisplayMode = ref<"user" | "loaded">("user");
 const selectedPreset = ref<PipelinePresetId | "">("");
-const collapsed = ref(localStorage.getItem(COLLAPSED_KEY) === "true");
+// Until the user opens or closes it, start collapsed where screen space is short
+// (tablets, phones, low windows): the pipeline itself matters more there.
+const savedCollapsed = localStorage.getItem(COLLAPSED_KEY);
+const collapsed = ref(
+  savedCollapsed === null
+    ? window.innerWidth < 1200 || window.innerHeight < 900
+    : savedCollapsed === "true",
+);
 const defaults = getDefaultPipelineConfig();
 
 const presetEntries = Object.entries(PIPELINE_PRESETS) as [
@@ -325,7 +332,10 @@ watch(instructionDisplayMode, mode => {
           <div class="structure-scroll">
             <div
               class="structure-table"
-              :style="{ gridTemplateColumns: `auto repeat(${groups.length}, minmax(max-content, 1fr))` }"
+              :style="{
+                gridTemplateColumns: `auto repeat(${groups.length}, minmax(max-content, 1fr))`,
+                '--st-rows': groups.length + 1,
+              }"
             >
               <!-- Row 1: stage and its sub-stages -->
               <span />
@@ -918,6 +928,52 @@ $accent: var(--bs-primary, #0d6efd);
     align-items: flex-end;
     border-bottom: 1px solid rgba(var(--stage-color), 0.25);
     border-radius: 0 0 6px 6px;
+  }
+}
+
+/*
+ * Narrow (phones): the same table transposed, one row per stage. The cells come in
+ * rows (heads, depths, cycles); filling the grid by columns turns each of those into
+ * a column, so the markup stays the same.
+ */
+.cfg-structure {
+  container-type: inline-size;
+}
+
+@container (max-width: 480px) {
+  .structure-table {
+    grid-template-columns: auto auto minmax(0, 1fr) !important;
+    grid-template-rows: repeat(var(--st-rows), auto);
+    grid-auto-flow: column;
+    row-gap: 4px;
+    column-gap: 0;
+  }
+
+  .row-label {
+    text-align: center;
+    padding: 0 0.4rem;
+  }
+
+  .st-head {
+    justify-content: center;
+    border-radius: 6px 0 0 6px;
+    border-top: 0;
+    border-left: 3px solid rgb(var(--stage-color));
+    min-width: 64px;
+  }
+
+  .st-cell {
+    border-left: 0;
+    border-right: 0;
+    border-top: 1px solid rgba(var(--stage-color), 0.25);
+    border-bottom: 1px solid rgba(var(--stage-color), 0.25);
+
+    &.st-fields {
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      border-right: 1px solid rgba(var(--stage-color), 0.25);
+      border-radius: 0 6px 6px 0;
+    }
   }
 }
 
