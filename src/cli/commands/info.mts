@@ -1,5 +1,5 @@
 /**
- * Copyright 2018-2026 CREATOR Team.
+ * Copyright 2018-2027 CREATOR Team.
  *
  * This file is part of CREATOR.
  *
@@ -99,7 +99,7 @@ export function handleAboutCommand(): void {
         );
         console.log(
             "║" +
-                colorText(" © Copyright (C) 2025 CREATOR Team", "35").padEnd(
+                colorText(" © Copyright (C) 2027 CREATOR Team", "35").padEnd(
                     69,
                 ) +
                 "║",
@@ -122,7 +122,7 @@ export function handleAboutCommand(): void {
         console.log("\nAbout");
         console.log("CREATOR is a didactic and generic assembly simulator");
         console.log("designed for teaching computer architecture concepts.");
-        console.log("Copyright (C) 2025 CREATOR Team");
+        console.log("Copyright (C) 2027 CREATOR Team");
     }
 }
 
